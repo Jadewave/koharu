@@ -383,6 +383,7 @@
       "description": "Choose the models and options used to process each page.",
       "modelLabel": "{{stage}} model",
       "options": {
+        "onomatopoeiaThreshold": "Onomatopoeia threshold",
         "bubbleThreshold": "Bubble threshold",
         "negativePrompt": "Negative prompt",
         "panelThreshold": "Panel threshold",

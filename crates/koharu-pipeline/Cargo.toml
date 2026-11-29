@@ -19,6 +19,7 @@ clap = { workspace = true }
 futures = { workspace = true }
 image = { workspace = true }
 imageproc = { workspace = true }
+kurbo = { workspace = true }
 koharu-ml = { workspace = true }
 koharu-config = { workspace = true }
 koharu-renderer = { workspace = true }

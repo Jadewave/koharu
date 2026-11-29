@@ -31,7 +31,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-use super::{StageInput, StageProcessor, finish, generation};
+use super::{StageInput, StageProcessor, finish, generation, text_mask};
 use crate::{DetectionModel, ModelCell};
 
 const MODEL_ID: &str = "mayocream/koharu-layout-rfdetr-seg-2xl-1152";
@@ -61,6 +61,8 @@ const DIALOGUE_MASK_CONTAINMENT_THRESHOLD: f32 = 0.9;
 const DEFAULT_TEXT_THRESHOLD: f32 = 0.2;
 const DEFAULT_BUBBLE_THRESHOLD: f32 = 0.35;
 const DEFAULT_PANEL_THRESHOLD: f32 = 0.55;
+// A text box lying at least this fraction inside a larger text box is dropped.
+const NESTED_TEXT_CONTAINMENT: f32 = 0.8;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default)]
@@ -78,7 +80,9 @@ pub(super) struct Processor {
 
 impl Processor {
     pub(super) fn new(mut config: DetectionModel, device: koharu_ml::Device) -> Self {
-        let DetectionModel::KoharuLayoutRFDetrSeg2XL(settings) = &mut config;
+        let DetectionModel::KoharuLayoutRFDetrSeg2XL(settings) = &mut config else {
+            unreachable!("the RF-DETR detection stage is built for the RF-DETR model");
+        };
         for (name, value) in [
             ("text", &mut settings.text_threshold),
             ("bubble", &mut settings.bubble_threshold),
@@ -154,7 +158,9 @@ struct Model {
 
 impl Model {
     async fn load(device: koharu_ml::Device, config: &DetectionModel) -> Result<Self> {
-        let DetectionModel::KoharuLayoutRFDetrSeg2XL(config) = config;
+        let DetectionModel::KoharuLayoutRFDetrSeg2XL(config) = config else {
+            unreachable!("the RF-DETR detection stage is built for the RF-DETR model");
+        };
         let network = KoharuLayoutRFDetrSeg2XL::load(device).await?;
         let mut thresholds = network.recommended_thresholds();
         thresholds.text = config.text_threshold.unwrap_or(DEFAULT_TEXT_THRESHOLD);
@@ -239,7 +245,7 @@ async fn build_patch(
     finish(edit)
 }
 
-fn remove_previous_regions(
+pub(super) fn remove_previous_regions(
     input: &StageInput,
     edit: &mut koharu_scene::Edit,
     generation: &Generation,
@@ -288,7 +294,12 @@ async fn write_page(
     if let Some(region) = input.region {
         detections.retain(|detection| intersects(detection.bbox, region));
     }
-    non_maximum_suppression(&mut detections, 0.5);
+    // A text that is dropped as a duplicate of another, or as nested in a larger one, is not
+    // OCR'd or translated twice, but its glyphs are on the page all the same, and the mask of the
+    // text that was kept does not necessarily reach them: its mask still goes into the text mask.
+    let mut dropped = non_maximum_suppression(&mut detections, 0.5);
+    dropped.extend(suppress_nested_text(&mut detections, NESTED_TEXT_CONTAINMENT));
+    dropped.retain(|detection| detection.label == "text");
     sort_by_layout(&mut detections);
 
     let image = image.to_rgb8();
@@ -296,7 +307,7 @@ async fn write_page(
         .context("failed to write detected regions")?;
     link_dialogue_regions(edit, &regions, generation)
         .context("failed to associate detected text with dialogue regions")?;
-    write_masks(input, edit, page, &detections, size)
+    write_masks(input, edit, page, &detections, &dropped, &image, size)
         .await
         .context("failed to write detection masks")
 }
@@ -481,7 +492,7 @@ fn containing_bubble<'regions, 'detections>(
         .min_by_key(|bubble| bubble.area)
 }
 
-fn write_text_role(
+pub(super) fn write_text_role(
     edit: &mut koharu_scene::Edit,
     entity: EntityId,
     role: &str,
@@ -1321,7 +1332,7 @@ fn color_luminance(color: [u8; 3]) -> u32 {
     u32::from(color[0]) * 54 + u32::from(color[1]) * 183 + u32::from(color[2]) * 19
 }
 
-fn rectangle_geometry([left, top, right, bottom]: [f32; 4]) -> Geometry {
+pub(super) fn rectangle_geometry([left, top, right, bottom]: [f32; 4]) -> Geometry {
     Geometry::rectangle(
         f64::from(left),
         f64::from(top),
@@ -1392,9 +1403,11 @@ async fn write_masks(
     edit: &mut koharu_scene::Edit,
     page: EntityId,
     detections: &[KoharuLayoutDetection],
+    dropped: &[KoharuLayoutDetection],
+    image: &RgbImage,
     size: ImageSize,
 ) -> Result<()> {
-    write_mask(input, edit, page, detections, size).await?;
+    write_mask(input, edit, page, detections, dropped, image, size).await?;
     edit.remove_asset(page, &AssetRole::new("bubble-mask")?)?;
     Ok(())
 }
@@ -1404,15 +1417,32 @@ async fn write_mask(
     edit: &mut koharu_scene::Edit,
     page: EntityId,
     detections: &[KoharuLayoutDetection],
+    dropped: &[KoharuLayoutDetection],
+    image: &RgbImage,
     size: ImageSize,
 ) -> Result<()> {
+    let masked = detections.iter().chain(dropped);
     let mut mask = if size.width > 0 && size.height > 0 {
         let radius = ((size.width.max(size.height) as f32 / 1024.0) * 6.0)
             .round()
             .clamp(1.0, 255.0) as u8;
-        closed_mask_for(detections, "text", size, radius)
+        let mut mask = closed_mask_for(masked, "text", size, radius);
+        // What the instance masks still miss inside the boxes of the texts: strokes on a
+        // background of one colour (see `text_mask`).
+        let boxes = detections
+            .iter()
+            .filter(|detection| detection.label == "text")
+            .map(|detection| detection.bbox)
+            .collect::<Vec<_>>();
+        let added = text_mask::complete_text_mask(image, &boxes, &mut mask, radius);
+        tracing::debug!(
+            dropped = dropped.len(),
+            added,
+            "text mask completed with the masks of dropped texts and the strokes the masks missed"
+        );
+        mask
     } else {
-        mask_for(detections, "text", size)
+        mask_for(masked, "text", size)
     };
     if let Some(bounds) = input.region {
         preserve_mask_outside_region(input, page, "text-mask", bounds, &mut mask).await?;
@@ -1441,7 +1471,7 @@ async fn write_mask(
     Ok(())
 }
 
-async fn preserve_mask_outside_region(
+pub(super) async fn preserve_mask_outside_region(
     input: &StageInput,
     page: EntityId,
     role: &str,
@@ -1473,7 +1503,7 @@ async fn preserve_mask_outside_region(
     Ok(())
 }
 
-fn region_kind(label: &str) -> Result<RegionKind> {
+pub(super) fn region_kind(label: &str) -> Result<RegionKind> {
     RegionKind::new(match label {
         "text" => TextRegion::KIND,
         "bubble" => BubbleRegion::KIND,
@@ -1483,22 +1513,26 @@ fn region_kind(label: &str) -> Result<RegionKind> {
     .map_err(Into::into)
 }
 
-fn mask_for(detections: &[KoharuLayoutDetection], label: &str, size: ImageSize) -> GrayImage {
+fn mask_for<'a>(
+    detections: impl IntoIterator<Item = &'a KoharuLayoutDetection>,
+    label: &str,
+    size: ImageSize,
+) -> GrayImage {
     let mut mask = GrayImage::new(size.width, size.height);
-    for detection in detections.iter().filter(|value| value.label == label) {
+    for detection in detections.into_iter().filter(|value| value.label == label) {
         stamp_mask(&mut mask, &detection.mask, 0, 0);
     }
     mask
 }
 
-fn closed_mask_for(
-    detections: &[KoharuLayoutDetection],
+fn closed_mask_for<'a>(
+    detections: impl IntoIterator<Item = &'a KoharuLayoutDetection>,
     label: &str,
     size: ImageSize,
     radius: u8,
 ) -> GrayImage {
     let masks = detections
-        .iter()
+        .into_iter()
         .filter(|detection| detection.label == label)
         .map(|detection| &detection.mask)
         .filter(|mask| valid_mask(mask) && mask.width > 0 && mask.height > 0)
@@ -1649,7 +1683,7 @@ fn union(parents: &mut [usize], left: usize, right: usize) {
     }
 }
 
-fn intersects([left, top, right, bottom]: [f32; 4], region: crate::Bounds) -> bool {
+pub(super) fn intersects([left, top, right, bottom]: [f32; 4], region: crate::Bounds) -> bool {
     left < (region.x + region.width) as f32
         && right > region.x as f32
         && top < (region.y + region.height) as f32
@@ -1663,7 +1697,11 @@ fn detection_order(left: &KoharuLayoutDetection, right: &KoharuLayoutDetection) 
         .then_with(|| left.label.cmp(&right.label))
 }
 
-fn non_maximum_suppression(detections: &mut Vec<KoharuLayoutDetection>, threshold: f32) {
+/// Keeps the best of the detections that overlap and returns the others.
+fn non_maximum_suppression(
+    detections: &mut Vec<KoharuLayoutDetection>,
+    threshold: f32,
+) -> Vec<KoharuLayoutDetection> {
     detections.sort_by(|left, right| {
         right
             .score
@@ -1671,16 +1709,20 @@ fn non_maximum_suppression(detections: &mut Vec<KoharuLayoutDetection>, threshol
             .then_with(|| detection_order(left, right))
     });
     let mut kept = Vec::with_capacity(detections.len());
+    let mut dropped = Vec::new();
     for candidate in detections.drain(..) {
         let suppressed = kept.iter().any(|existing: &KoharuLayoutDetection| {
             existing.label == candidate.label
                 && suppression_overlap(existing, &candidate) >= threshold
         });
-        if !suppressed {
+        if suppressed {
+            dropped.push(candidate);
+        } else {
             kept.push(candidate);
         }
     }
     *detections = kept;
+    dropped
 }
 
 /// Bubble regions are instance-segmentation results, so rectangle IoU alone is
@@ -1908,6 +1950,40 @@ fn intersection_over_union(left: [f32; 4], right: [f32; 4]) -> f32 {
     }
 }
 
+/// Drops text boxes that lie (at least `containment` of their area) inside a larger
+/// text box. NMS only removes boxes with IoU above its threshold, so a small box
+/// fully contained in a big one survives it and would be OCR'd and translated twice. Returns the
+/// dropped boxes: their glyphs are still on the page.
+fn suppress_nested_text(
+    detections: &mut Vec<KoharuLayoutDetection>,
+    containment: f32,
+) -> Vec<KoharuLayoutDetection> {
+    let boxes = detections
+        .iter()
+        .map(|detection| (detection.label == "text", detection.bbox))
+        .collect::<Vec<_>>();
+    let mut kept = Vec::with_capacity(detections.len());
+    let mut dropped = Vec::new();
+    for (current, detection) in detections.drain(..).enumerate() {
+        let own = area(detection.bbox);
+        let nested = detection.label == "text"
+            && own > 0.0
+            && boxes.iter().enumerate().any(|(other, (is_text, bbox))| {
+                other != current
+                    && *is_text
+                    && area(*bbox) > own
+                    && intersection_area(detection.bbox, *bbox) / own >= containment
+            });
+        if nested {
+            dropped.push(detection);
+        } else {
+            kept.push(detection);
+        }
+    }
+    *detections = kept;
+    dropped
+}
+
 fn intersection_area(left: [f32; 4], right: [f32; 4]) -> f32 {
     (left[2].min(right[2]) - left[0].max(right[0])).max(0.0)
         * (left[3].min(right[3]) - left[1].max(right[1])).max(0.0)
@@ -1935,7 +2011,7 @@ mod tests {
         ImageSize, KoharuLayoutRFDetrSeg2XLConfig, MaskPixel, PageRegions, Processor, RegionOutput,
         StageInput, StageProcessor, closed_mask_for, color_palette, generation, infer_typography,
         layout_order, link_dialogue_regions, mask_containment, mask_for, mask_geometry,
-        non_maximum_suppression, normalize_text_color, write_region,
+        non_maximum_suppression, normalize_text_color, suppress_nested_text, write_region,
     };
 
     #[test]
@@ -1949,7 +2025,9 @@ mod tests {
             koharu_ml::Device::cpu(),
         );
 
-        let DetectionModel::KoharuLayoutRFDetrSeg2XL(settings) = &processor.config;
+        let DetectionModel::KoharuLayoutRFDetrSeg2XL(settings) = &processor.config else {
+            unreachable!();
+        };
         assert_eq!(settings.text_threshold, None);
         assert_eq!(settings.bubble_threshold, None);
         assert_eq!(settings.panel_threshold, Some(0.55));
@@ -2378,6 +2456,27 @@ mod tests {
     }
 
     #[test]
+    fn nested_text_boxes_keep_only_the_larger_box() {
+        let mut detections = vec![
+            detection("text", 0.9, [0.0, 0.0, 100.0, 100.0]),
+            detection("text", 0.8, [20.0, 20.0, 80.0, 80.0]),
+            detection("text", 0.7, [90.0, 90.0, 140.0, 140.0]),
+            detection("text", 0.6, [200.0, 0.0, 250.0, 50.0]),
+            detection("bubble", 0.9, [20.0, 20.0, 80.0, 80.0]),
+        ];
+
+        suppress_nested_text(&mut detections, 0.8);
+
+        let texts = detections
+            .iter()
+            .filter(|detection| detection.label == "text")
+            .map(|detection| detection.score)
+            .collect::<Vec<_>>();
+        assert_eq!(texts, [0.9, 0.7, 0.6]);
+        assert!(detections.iter().any(|detection| detection.label == "bubble"));
+    }
+
+    #[test]
     fn bubble_nms_uses_mask_iou_instead_of_overlapping_bounding_boxes() {
         let make_bubble = |score: f32, x: u32, y: u32| KoharuLayoutDetection {
             label_id: 2,
@@ -2426,6 +2525,49 @@ mod tests {
 
         assert_eq!(detections.len(), 1, "duplicate bubble masks should be suppressed");
         assert_eq!(detections[0].score, 0.9);
+    }
+
+    #[test]
+    fn the_mask_of_a_text_dropped_as_a_duplicate_or_as_nested_still_reaches_the_text_mask() {
+        let text = |score: f32, bbox: [f32; 4], x: u32| KoharuLayoutDetection {
+            label_id: 0,
+            label: "text".to_owned(),
+            score,
+            bbox,
+            area: 1,
+            mask: KoharuLayoutMask {
+                x,
+                y: 0,
+                width: 1,
+                height: 1,
+                pixels: vec![255],
+            },
+        };
+        let mut detections = vec![
+            text(0.9, [0.0, 0.0, 100.0, 100.0], 0),
+            // Nested in the first.
+            text(0.8, [20.0, 20.0, 80.0, 80.0], 3),
+            // A duplicate of the first.
+            text(0.6, [0.0, 0.0, 98.0, 100.0], 5),
+        ];
+        let mut dropped = non_maximum_suppression(&mut detections, 0.5);
+        dropped.extend(suppress_nested_text(&mut detections, 0.8));
+        assert_eq!(detections.len(), 1);
+        assert_eq!(dropped.len(), 2);
+
+        let size = ImageSize {
+            width: 8,
+            height: 1,
+        };
+        assert_eq!(
+            mask_for(&detections, "text", size).as_raw(),
+            &[255, 0, 0, 0, 0, 0, 0, 0],
+            "the kept text alone leaves the glyphs of the others uncovered"
+        );
+        assert_eq!(
+            mask_for(detections.iter().chain(&dropped), "text", size).as_raw(),
+            &[255, 0, 0, 255, 0, 255, 0, 0]
+        );
     }
 
     #[test]
@@ -2879,4 +3021,4 @@ mod tests {
 
         assert!(color_palette(&pixels).len() <= 16 * 16 * 16);
     }
-    }
+}

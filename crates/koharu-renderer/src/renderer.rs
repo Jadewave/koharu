@@ -18,15 +18,10 @@ use koharu_scene::{
 };
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use skrifa::{
-    GlyphId, MetadataProvider,
-    instance::Size,
-    outline::{DrawSettings, OutlinePen},
-};
 use tokio_rayon::AsyncThreadPool as _;
 use vello::{
     Scene,
-    kurbo::{Affine, BezPath, Rect, Vec2},
+    kurbo::{Affine, Rect, Vec2},
     peniko::Fill,
 };
 
@@ -35,7 +30,7 @@ use crate::{
     RasterImage, RenderBounds, RenderDependency, RenderDiagnostic, Result, RetentionStats,
     TextAlign, TextMetadata, TypesettingConfig, WritingMode,
     bubble::{GeometryFrame, LayoutBox, contour, flow_cells, geometry_bounds, geometry_frame},
-    fonts::{FontPreview, FontRequest, Fonts},
+    fonts::{self, FontRequest, Preview},
     frame::{
         FrameData, ImageNodeDescriptor, LayerData, LocalTextMetadata, NodeDescriptor, RetainedNode,
         prepare_frame,
@@ -59,7 +54,6 @@ pub struct Renderer {
 
 struct RendererInner {
     typesetting: Arc<ArcSwap<TypesettingConfig>>,
-    fonts: Arc<Fonts>,
     images: Mutex<ImageCache>,
     image_loads: Mutex<HashMap<BlobId, Weak<ImageLoad>>>,
     nodes: Mutex<NodeCache>,
@@ -102,7 +96,6 @@ impl Renderer {
         Self {
             inner: Arc::new(RendererInner {
                 typesetting: Arc::new(ArcSwap::from_pointee(typesetting)),
-                fonts: Arc::new(Fonts::new()),
                 images: Mutex::new(ImageCache::new()),
                 image_loads: Mutex::new(HashMap::new()),
                 nodes: Mutex::new(NodeCache::new(DEFAULT_RETAINED_NODES)),
@@ -155,11 +148,7 @@ impl Renderer {
     }
 
     pub async fn available_fonts(&self) -> Result<Vec<FontFamily>> {
-        self.inner
-            .fonts
-            .families()
-            .await
-            .map_err(Error::FontResource)
+        fonts::list().await.map_err(Error::FontResource)
     }
 
     pub async fn font_preview(
@@ -170,45 +159,46 @@ impl Renderer {
         const FONT_SIZE: f32 = 24.0;
         const PREVIEW_HEIGHT: u32 = 96;
 
-        let font = match self
-            .inner
-            .fonts
-            .preview(family_name)
+        match fonts::preview(family_name)
             .await
             .map_err(Error::FontResource)?
         {
-            FontPreview::Webp(bytes) => return Ok(bytes),
-            FontPreview::System(font) => *font,
-        };
+            Preview::Webp(bytes) => return Ok(bytes),
+            Preview::Installed(_) => {}
+        }
         let label = family_name.to_owned();
-        self.inner
-            .fonts
-            .prepare(&[FontRequest {
-                family: "Arial".to_owned(),
-                weight: Some(400),
-                style: Some(FontStyle::Normal),
-            }])
-            .await
-            .map_err(Error::FontResource)?;
-        let fonts = self.inner.fonts.clone();
+        fonts::prepare(vec![FontRequest {
+            family: "Arial".to_owned(),
+            weight: Some(400),
+            italic: false,
+        }])
+        .await;
         let (scene, width) = tokio_rayon::spawn(move || {
-            let preview_fonts = if font.renders(&label, FONT_SIZE) {
-                vec![font]
-            } else {
-                fonts.resolve(Some("Arial"), Some(400), None, &[], &label, None)?
+            // The family's name in its own face, and in Arial's where it has no glyphs for it.
+            let set = |size: f64| -> anyhow::Result<crate::text::TextLayout> {
+                let text = crate::model::Text {
+                    content: label.as_str().into(),
+                    style: crate::model::TextStyle {
+                        chars: crate::model::CharStyle {
+                            family: Some(label.clone()),
+                            size: Some(size),
+                            ..crate::model::CharStyle::default()
+                        },
+                        ..crate::model::TextStyle::default()
+                    },
+                    ..crate::model::Text::default()
+                };
+                crate::text::layout(&text, |style, content| {
+                    fonts::chain(style, &[], content, &crate::model::LanguageIdentifier::UNKNOWN)
+                })?
+                .ok_or_else(|| anyhow::anyhow!("the family name has no characters"))
             };
-            let measured = crate::TextLayout::new(&preview_fonts[0])
-                .with_fallback_fonts(&preview_fonts[1..])
-                .with_font_size(FONT_SIZE)
-                .run(&label)?;
-            let size = FONT_SIZE * PREVIEW_HEIGHT as f32 / measured.height.max(1.0);
-            let layout = crate::TextLayout::new(&preview_fonts[0])
-                .with_fallback_fonts(&preview_fonts[1..])
-                .with_font_size(size)
-                .run(&label)?;
-            let width = layout.width.ceil().max(1.0) as u32;
+            let measured = set(f64::from(FONT_SIZE))?;
+            let size = f64::from(FONT_SIZE) * f64::from(PREVIEW_HEIGHT) / measured.bounds.height().max(1.0);
+            let layout = set(size)?;
+            let width = layout.bounds.width().ceil().max(1.0) as u32;
             let mut scene = Scene::new();
-            draw_font_preview(&mut scene, &layout)?;
+            draw_font_preview(&mut scene, &layout);
             Ok::<_, anyhow::Error>((scene, width))
         })
         .await
@@ -282,11 +272,7 @@ impl Renderer {
         };
 
         let font_requests = font_requests(&pending);
-        self.inner
-            .fonts
-            .prepare(&font_requests)
-            .await
-            .map_err(Error::FontResource)?;
+        fonts::prepare(font_requests).await;
         let image_ids = pending
             .iter()
             .filter_map(|(_, descriptor)| match descriptor {
@@ -297,13 +283,12 @@ impl Renderer {
         let images = Arc::new(self.load_images(snapshot, image_ids).await?);
         if !pending.is_empty() {
             let workers = self.workers()?;
-            let fonts = self.inner.fonts.clone();
             let built = workers
                 .spawn_async(move || {
                     pending
                         .into_par_iter()
                         .map(|(index, descriptor)| {
-                            build_node(descriptor, &fonts, &images).map(|node| (index, node))
+                            build_node(descriptor, &images).map(|node| (index, node))
                         })
                         .collect::<Result<Vec<_>>>()
                 })
@@ -818,10 +803,10 @@ impl Traversal<'_> {
                 .and_then(|value| value.color)
                 .unwrap_or([0, 0, 0, 255]),
             stroke: resolve_stroke(typography.as_ref()),
-            line_height: 1.2,
+            line_height: 1.15,
             letter_spacing: 0.0,
             word_spacing: 0.0,
-            text_inset: [4.0; 4],
+            text_inset: [3.0; 4],
             point_text: !is_bubble && layout.kind == TextLayoutKind::Point,
         };
         Ok(Some(LayerDraft {
@@ -956,6 +941,7 @@ fn resolve_balloon_flows(snapshot: &Snapshot, page: EntityId) -> Result<BalloonF
                 continue;
             }
             let anchor = flow_anchor(snapshot, content, &mut dependencies)?;
+            dependencies.insert(component_dependency::<Typography>(entity));
             groups.entry(balloon).or_default().push(FlowSeed {
                 layer: entity,
                 anchor,
@@ -993,12 +979,19 @@ fn resolve_balloon_flows(snapshot: &Snapshot, page: EntityId) -> Result<BalloonF
             .iter()
             .map(|seed| seed.anchor.unwrap_or(center))
             .collect::<Vec<_>>();
-        let cells = (seeds.len() > 1).then(|| flow_cells(frame, &balloon_contour, &anchors));
+        let rooms = seeds
+            .iter()
+            .map(|seed| room_geometry(snapshot, seed.layer, &geometry))
+            .collect::<Result<Vec<_>>>()?;
+        let cells = (seeds.len() > 1 && rooms.iter().any(Option::is_none))
+            .then(|| flow_cells(frame, &balloon_contour, &anchors));
         let dependencies: Arc<[RenderDependency]> = dependencies.iter().cloned().collect();
         for (index, seed) in seeds.into_iter().enumerate() {
             // Persisting a canvas transform must preserve the exact shape used
             // for layout, including the division between joined balloon lobes.
-            let geometry = if let Some(cell) = cells.as_ref().and_then(|cells| cells.get(index)) {
+            let geometry = if let Some(room) = rooms[index].clone() {
+                room
+            } else if let Some(cell) = cells.as_ref().and_then(|cells| cells.get(index)) {
                 let (sin, cos) = f64::from(frame.angle_degrees).to_radians().sin_cos();
                 let half_width = f64::from(frame.bounds.width) * 0.5;
                 let half_height = f64::from(frame.bounds.height) * 0.5;
@@ -1039,6 +1032,44 @@ fn resolve_balloon_flows(snapshot: &Snapshot, page: EntityId) -> Result<BalloonF
         dependencies: all_dependencies,
     })
 }
+
+/// The room the layout model gave a text layer in its balloon, as the polygon its path flattens
+/// to: its own share of the balloon where it has company, else the whole outline.
+fn room_geometry(
+    snapshot: &Snapshot,
+    layer: EntityId,
+    balloon: &Geometry,
+) -> Result<Option<Geometry>> {
+    let Some(typography) = snapshot.component::<Typography>(layer)? else {
+        return Ok(None);
+    };
+    let Some(data) = typography.extensions.get(ROOM) else {
+        return Ok(None);
+    };
+    let Ok(path) = kurbo::BezPath::from_svg(data) else {
+        return Ok(None);
+    };
+    let mut points = Vec::new();
+    kurbo::flatten(path.iter(), 0.25, |element| match element {
+        kurbo::PathEl::MoveTo(point) | kurbo::PathEl::LineTo(point) => {
+            points.push(koharu_scene::Point {
+                x: point.x,
+                y: point.y,
+            });
+        }
+        _ => {}
+    });
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    Ok((points.len() >= 3).then(|| Geometry {
+        origin: balloon.origin.clone(),
+        points,
+    }))
+}
+
+/// The extension key under which the layout model's room for a text layer is kept.
+const ROOM: &str = "dev.koharu.layout.room";
 
 fn flow_anchor(
     snapshot: &Snapshot,
@@ -1104,7 +1135,6 @@ fn image_draft(
 
 fn build_node(
     descriptor: NodeDescriptor,
-    fonts: &Fonts,
     images: &HashMap<BlobId, Arc<DecodedImage>>,
 ) -> Result<RetainedNode> {
     match &descriptor {
@@ -1160,7 +1190,7 @@ fn build_node(
             })
         }
         NodeDescriptor::Text(text) => {
-            let rendered = TextRenderer::new().render_descriptor(text, fonts)?;
+            let rendered = TextRenderer::new().render_descriptor(text)?;
             Ok(RetainedNode {
                 descriptor,
                 scene: rendered.scene,
@@ -1337,16 +1367,12 @@ fn font_requests(pending: &[(usize, NodeDescriptor)]) -> Vec<FontRequest> {
             .chain(text.font_families.first())
             .take(1)
         {
-            let style = match text.font_style.unwrap_or(FontStyle::Normal) {
-                FontStyle::Normal => 0,
-                FontStyle::Italic => 1,
-                FontStyle::Oblique => 2,
-            };
-            if seen.insert((family.to_ascii_lowercase(), text.font_weight, style)) {
+            let italic = text.font_style.is_some_and(|style| style != FontStyle::Normal);
+            if seen.insert((family.to_ascii_lowercase(), text.font_weight, italic)) {
                 requests.push(FontRequest {
                     family: family.clone(),
                     weight: text.font_weight,
-                    style: text.font_style,
+                    italic,
                 });
             }
         }
@@ -1618,61 +1644,22 @@ impl AffectedDependencies {
     }
 }
 
-fn draw_font_preview(scene: &mut Scene, layout: &crate::LayoutRun<'_>) -> anyhow::Result<()> {
+fn draw_font_preview(scene: &mut Scene, layout: &crate::text::TextLayout) {
     let brush = vello::peniko::Color::from_rgba8(0, 0, 0, 255);
-    for line in &layout.lines {
-        let (baseline_x, baseline_y) = line.baseline;
-        let mut pen_x = 0.0;
-        let mut pen_y = 0.0;
-        for glyph in &line.glyphs {
-            let font = glyph.font.skrifa_ref()?;
-            if let Some(outline) = font.outline_glyphs().get(GlyphId::new(glyph.glyph_id)) {
-                let mut path = BezPath::new();
-                outline.draw(
-                    DrawSettings::unhinted(Size::new(layout.font_size), glyph.font.location()),
-                    &mut PreviewOutline(&mut path),
-                )?;
-                let transform = Affine::translate((
-                    f64::from(baseline_x + pen_x + glyph.x_offset),
-                    f64::from(baseline_y + pen_y - glyph.y_offset),
-                )) * Affine::scale_non_uniform(1.0, -1.0);
-                scene.fill(Fill::NonZero, transform, brush, None, &path);
-            }
-            pen_x += glyph.x_advance;
-            pen_y -= glyph.y_advance;
+    let size = layout.resolved.runs.first().map_or(24.0, |run| run.size);
+    // The text's own coordinates have its top left at the layout bounds'.
+    let origin = (-layout.bounds.x0, -layout.bounds.y0);
+    for run in &layout.runs {
+        for glyph in &run.glyphs {
+            let Some(path) = run.font.outline(glyph.id, size) else {
+                continue;
+            };
+            let transform = Affine::translate((
+                f64::from(glyph.x) + origin.0,
+                f64::from(glyph.y) + origin.1,
+            )) * Affine::scale_non_uniform(1.0, -1.0);
+            scene.fill(Fill::NonZero, transform, brush, None, &path);
         }
-    }
-    Ok(())
-}
-
-struct PreviewOutline<'a>(&'a mut BezPath);
-
-impl OutlinePen for PreviewOutline<'_> {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.0.move_to((f64::from(x), f64::from(y)));
-    }
-
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.0.line_to((f64::from(x), f64::from(y)));
-    }
-
-    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        self.0.quad_to(
-            (f64::from(cx0), f64::from(cy0)),
-            (f64::from(x), f64::from(y)),
-        );
-    }
-
-    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.0.curve_to(
-            (f64::from(cx0), f64::from(cy0)),
-            (f64::from(cx1), f64::from(cy1)),
-            (f64::from(x), f64::from(y)),
-        );
-    }
-
-    fn close(&mut self) {
-        self.0.close_path();
     }
 }
 
@@ -1802,7 +1789,6 @@ mod tests {
         let renderer = Renderer::default();
         let cloned = renderer.clone();
         assert!(Arc::ptr_eq(&renderer.inner, &cloned.inner));
-        assert!(!renderer.inner.fonts.is_system_initialized());
         assert!(renderer.inner.workers.get().is_none());
     }
 
@@ -2069,9 +2055,15 @@ mod tests {
             .unwrap();
         let base = session.commit(create).await.unwrap().snapshot;
         let (page, bubble, layers) = ids.unwrap();
-        let font = crate::fonts::FontSystem::new().first_font().unwrap();
+        let family = crate::fonts::list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|family| family.sources.contains(&crate::FontSource::System))
+            .unwrap()
+            .name;
         let renderer = Renderer::with_typesetting(TypesettingConfig {
-            font_families: vec![font.family_name().to_owned()],
+            font_families: vec![family],
         });
         let base_compiled = renderer.compile(&base, page).unwrap();
         let first = base_compiled

@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use image::DynamicImage;
 use koharu_ml::{
-    baberu_ocr::BaberuOcr, hayai_ocr::HayaiOcr, manga_ocr::MangaOcr,
+    baberu_ocr::BaberuOcr, hayai_ocr::HayaiOcr, hayai_ocr_v27::HayaiOcrV27, manga_ocr::MangaOcr, manga_ocr_ar::MangaOcrAr,
     paddle_ocr_vl::PaddleOCRVLTask, paddle_ocr_vl_quantized::PaddleOCRVLQuantized,
     pp_ocr_v6_manga::PpOcrV6Manga,
 };
@@ -38,8 +38,10 @@ impl StageProcessor for Processor {
     fn model(&self) -> &'static str {
         match self.config {
             OcrModel::MangaOcr => "manga-ocr",
+            OcrModel::MangaOcrAr => "manga-ocr-ar",
             OcrModel::BaberuOcr => "baberu-ocr",
             OcrModel::HayaiOcr => "hayai-ocr",
+            OcrModel::HayaiOcrV27 => "hayai-ocr-v2.7",
             OcrModel::PaddleOcrVl1_6 => "paddleocr-vl-1.6",
             OcrModel::PpOcrV6Manga => "pp-ocrv6-manga",
         }
@@ -68,8 +70,10 @@ impl StageProcessor for Processor {
 
 enum Model {
     Manga(Arc<Mutex<MangaOcr>>),
+    MangaAr(Arc<Mutex<MangaOcrAr>>),
     Baberu(Arc<Mutex<BaberuOcr>>),
     Hayai(Arc<Mutex<HayaiOcr>>),
+    HayaiV27(Arc<Mutex<HayaiOcrV27>>),
     Paddle(Arc<Mutex<PaddleOCRVLQuantized>>),
     PpOcrV6Manga(Arc<Mutex<PpOcrV6Manga>>),
 }
@@ -80,11 +84,17 @@ impl Model {
             OcrModel::MangaOcr => Ok(Self::Manga(Arc::new(Mutex::new(
                 MangaOcr::load(device).await?,
             )))),
+            OcrModel::MangaOcrAr => Ok(Self::MangaAr(Arc::new(Mutex::new(
+                MangaOcrAr::load(device).await?,
+            )))),
             OcrModel::BaberuOcr => Ok(Self::Baberu(Arc::new(Mutex::new(
                 BaberuOcr::load(device).await?,
             )))),
             OcrModel::HayaiOcr => Ok(Self::Hayai(Arc::new(Mutex::new(
                 HayaiOcr::load(device).await?,
+            )))),
+            OcrModel::HayaiOcrV27 => Ok(Self::HayaiV27(Arc::new(Mutex::new(
+                HayaiOcrV27::load(device).await?,
             )))),
             OcrModel::PaddleOcrVl1_6 => Ok(Self::Paddle(Arc::new(Mutex::new(
                 PaddleOCRVLQuantized::load(device).await?,
@@ -98,8 +108,10 @@ impl Model {
     async fn run(&self, input: StageInput) -> Result<koharu_scene::Patch> {
         let model_name = match self {
             Self::Manga(_) => "manga-ocr",
+            Self::MangaAr(_) => "manga-ocr-ar",
             Self::Baberu(_) => "baberu-ocr",
             Self::Hayai(_) => "hayai-ocr",
+            Self::HayaiV27(_) => "hayai-ocr-v2.7",
             Self::Paddle(_) => "paddleocr-vl-1.6",
             Self::PpOcrV6Manga(_) => "pp-ocrv6-manga",
         };
@@ -154,6 +166,16 @@ impl Model {
                 })
                 .await?
             }
+            Self::MangaAr(model) => {
+                infer_text(model.clone(), targets, |model, image| {
+                    model
+                        .inference(std::slice::from_ref(image))?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| anyhow!("manga-ocr-ar returned no text"))
+                })
+                .await?
+            }
             Self::Baberu(model) => {
                 infer_text(model.clone(), targets, |model, image| {
                     model.inference(image)
@@ -163,6 +185,16 @@ impl Model {
             Self::Hayai(model) => {
                 infer_text(model.clone(), targets, |model, image| {
                     model.inference(image)
+                })
+                .await?
+            }
+            Self::HayaiV27(model) => {
+                infer_text(model.clone(), targets, |model, image| {
+                    model
+                        .inference(std::slice::from_ref(image))?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| anyhow!("hayai-ocr-v2.7 returned no text"))
                 })
                 .await?
             }

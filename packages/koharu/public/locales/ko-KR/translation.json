@@ -383,6 +383,7 @@
       "description": "각 페이지 처리에 사용할 모델과 옵션을 선택합니다.",
       "modelLabel": "{{stage}} 모델",
       "options": {
+        "onomatopoeiaThreshold": "의성어 임계값",
         "bubbleThreshold": "말풍선 임곗값",
         "negativePrompt": "네거티브 프롬프트",
         "panelThreshold": "패널 임곗값",

@@ -383,6 +383,7 @@
       "description": "Her sayfayı işlemek için kullanılan modelleri ve seçenekleri seçin.",
       "modelLabel": "{{stage}} modeli",
       "options": {
+        "onomatopoeiaThreshold": "Onomatope eşiği",
         "bubbleThreshold": "Konuşma balonu eşiği",
         "negativePrompt": "Negatif istem",
         "panelThreshold": "Panel eşiği",

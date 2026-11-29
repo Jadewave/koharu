@@ -383,6 +383,7 @@
       "description": "Выберите модели и параметры обработки каждой страницы.",
       "modelLabel": "Модель «{{stage}}»",
       "options": {
+        "onomatopoeiaThreshold": "Порог ономатопеи",
         "bubbleThreshold": "Порог пузыря",
         "negativePrompt": "Негативный промпт",
         "panelThreshold": "Порог панели",

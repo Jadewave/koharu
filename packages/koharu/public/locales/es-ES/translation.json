@@ -383,6 +383,7 @@
       "description": "Elige los modelos y opciones usados para procesar cada página.",
       "modelLabel": "Modelo de {{stage}}",
       "options": {
+        "onomatopoeiaThreshold": "Umbral de onomatopeyas",
         "bubbleThreshold": "Umbral de bocadillo",
         "negativePrompt": "Indicación negativa",
         "panelThreshold": "Umbral de viñeta",

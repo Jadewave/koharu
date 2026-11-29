@@ -29,6 +29,11 @@ jieba-rs = { workspace = true }
 unicode-bidi = { workspace = true }
 fontique = { workspace = true }
 futures = { workspace = true }
+icu_locale_core = { workspace = true }
+kurbo = { workspace = true }
+quick_cache = { workspace = true }
+serde_path_to_error = { workspace = true }
+smallvec = { workspace = true }
 parking_lot = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }

@@ -154,8 +154,7 @@ pub struct LanguageChoice {
     skip_all,
     fields(setting = "application")
 )]
-#[tauri::command]
-#[specta::specta]
+#[koharu_macros::command]
 pub(crate) async fn save_preferences(
     mut pipeline: PipelineConfig,
     providers: ProviderPreferences,
@@ -191,8 +190,14 @@ pub(crate) async fn save_preferences(
 }
 
 fn remember_pipeline_profiles(config: &mut PipelineConfig) {
-    let koharu_pipeline::DetectionModel::KoharuLayoutRFDetrSeg2XL(settings) = &config.detection;
-    config.processor.koharu_layout_rfdetr_seg_2xl = Some(settings.clone());
+    match &config.detection {
+        koharu_pipeline::DetectionModel::KoharuLayoutHighres(settings) => {
+            config.processor.koharu_layout_highres = Some(settings.clone());
+        }
+        koharu_pipeline::DetectionModel::KoharuLayoutRFDetrSeg2XL(settings) => {
+            config.processor.koharu_layout_rfdetr_seg_2xl = Some(settings.clone());
+        }
+    }
     if let koharu_pipeline::InpaintingModel::Flux2Klein(settings) = &config.inpainting {
         config.processor.flux2_klein = Some(settings.clone());
     }
@@ -201,14 +206,12 @@ fn remember_pipeline_profiles(config: &mut PipelineConfig) {
     }
 }
 
-#[tauri::command]
-#[specta::specta]
+#[koharu_macros::command]
 pub(crate) async fn get_preferences() -> std::result::Result<Preferences, Error> {
     Ok(Preferences::load()?)
 }
 
-#[tauri::command]
-#[specta::specta]
+#[koharu_macros::command]
 pub(crate) async fn get_translation_models() -> std::result::Result<Vec<Model>, Error> {
     Ok(koharu_translator::Translator::models().await?)
 }
