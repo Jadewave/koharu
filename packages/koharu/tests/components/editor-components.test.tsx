@@ -141,6 +141,7 @@ const preferences: Preferences = {
         reasoning: true,
       },
       generation: { vision: true, reasoning: false },
+      analysis: null,
       target_language: 'en-US',
       instructions: null,
     },

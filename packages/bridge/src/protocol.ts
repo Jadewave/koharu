@@ -448,6 +448,29 @@ export type ModelResources = {
 	devices: DeviceResources[],
 };
 
+/**
+ * The model that reads the pages of the analysis, as the user chose it in the translation
+ * settings. Any model of the picker can read: local, or hosted by any provider.
+ */
+export type AnalysisSelection = {
+	model: ModelSelection,
+	/**
+	 * Whether the model is sent the pictures of the pages. Off: it reads the OCR text only,
+	 * which is what a model without vision can do.
+	 */
+	vision: boolean,
+	/**
+	 * Whether the model thinks while it reads a page. Slower, and it needs `max_tokens` to be
+	 * large.
+	 */
+	reasoning: boolean,
+	/**
+	 * How many pages (pictures) one request carries, the pages repeated from the window before
+	 * it included. A local model has a limited context: give it fewer pages.
+	 */
+	batch_pages: number,
+};
+
 export type ModelSelection = {
 	provider: Provider,
 	model?: string | null,
@@ -622,7 +645,16 @@ export type Translation = {
 
 export type TranslationConfig = {
 	model: ModelSelection,
+	/**
+	 * The sampling, reasoning and vision settings of `model`.
+	 */
 	generation: GenerationConfig,
+	/**
+	 * The model that reads the pages and tells `model` who speaks to whom before it translates.
+	 * None: no analysis, and `model` alone reads each page with `generation` (its vision and
+	 * reasoning switches).
+	 */
+	analysis: AnalysisSelection | null,
 	target_language: string,
 	instructions: string | null,
 };

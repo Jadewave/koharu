@@ -156,9 +156,8 @@ impl Translator {
     /// `analysis.translate_models`.
     #[must_use]
     pub fn polish_enabled(&self) -> bool {
-        analysis_config().is_ok_and(|config| {
-            config.enabled && config.translate && !config.translate_models.is_empty()
-        })
+        analysis_config()
+            .is_ok_and(|config| config.translate && !config.translate_models.is_empty())
     }
 
     /// Translates a page the analysis read. `sources` are the lines of the page as OCR read them,
@@ -174,7 +173,7 @@ impl Translator {
         instructions: Option<&str>,
     ) -> anyhow::Result<Option<Polished>> {
         let config = analysis_config()?;
-        if !config.enabled || !config.translate {
+        if !config.translate {
             return Ok(None);
         }
         let story = self

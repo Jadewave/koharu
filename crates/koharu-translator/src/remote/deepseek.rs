@@ -8,7 +8,7 @@ use koharu_secrets::ExposeSecret;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use super::send_json;
+use super::{Chat, send_json};
 use crate::{
     GenerationConfig, Model, Provider, Result, TranslationRequest, backend::encode_image,
     display_name, prompt,
@@ -103,6 +103,68 @@ pub(super) async fn translate(
         .content
         .context("DeepSeek returned no message content")?;
     Ok(prompt::translations("deepseek", &text, &request.segments)?)
+}
+
+/// Asks the model for a JSON answer: the analysis of the work. DeepSeek answers in JSON mode
+/// without a schema, so the schema is told to the model in its instructions.
+pub(super) async fn chat_json(
+    client: &Client,
+    model: &str,
+    generation: &GenerationConfig,
+    chat: Chat,
+) -> Result<String> {
+    let api_key = koharu_secrets::get("deepseek")?.context("deepseek API key is not configured")?;
+    let system = format!(
+        "{}\n\nAnswer with one JSON object that follows this JSON Schema:\n{}",
+        chat.system, chat.schema
+    );
+    let user_content = if chat.images.is_empty() {
+        MessageContent::Text(chat.user)
+    } else {
+        let mut parts = vec![ContentPart::Text { text: chat.user }];
+        parts.extend(chat.images.into_iter().map(|url| ContentPart::ImageUrl {
+            image_url: ImageUrl { url },
+        }));
+        MessageContent::Parts(parts)
+    };
+    let body = ChatRequest {
+        model,
+        messages: [
+            Message {
+                role: "system",
+                content: MessageContent::Text(system),
+            },
+            Message {
+                role: "user",
+                content: user_content,
+            },
+        ],
+        temperature: generation.temperature,
+        top_p: generation.top_p,
+        max_tokens: generation.max_tokens,
+        thinking: generation.reasoning.map(|enabled| ThinkingConfig {
+            kind: if enabled { "enabled" } else { "disabled" },
+        }),
+        response_format: ResponseFormat {
+            kind: "json_object",
+        },
+    };
+    let response: ChatResponse = send_json(
+        "deepseek",
+        client
+            .post(URL)
+            .bearer_auth(api_key.expose_secret())
+            .json(&body),
+    )
+    .await?;
+    Ok(response
+        .choices
+        .into_iter()
+        .next()
+        .context("DeepSeek returned no choices")?
+        .message
+        .content
+        .context("DeepSeek returned no message content")?)
 }
 
 #[derive(Serialize)]

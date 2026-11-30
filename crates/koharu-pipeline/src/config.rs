@@ -195,7 +195,12 @@ impl Default for PipelineConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 pub struct TranslationConfig {
     pub model: koharu_translator::ModelSelection,
+    /// The sampling, reasoning and vision settings of `model`.
     pub generation: GenerationConfig,
+    /// The model that reads the pages and tells `model` who speaks to whom before it translates.
+    /// None: no analysis, and `model` alone reads each page with `generation` (its vision and
+    /// reasoning switches).
+    pub analysis: Option<koharu_translator::AnalysisSelection>,
     #[specta(type = String)]
     pub target_language: Language,
     pub instructions: Option<String>,
@@ -206,6 +211,7 @@ impl Default for TranslationConfig {
         Self {
             model: koharu_translator::ModelSelection::default(),
             generation: GenerationConfig::default(),
+            analysis: None,
             target_language: Language::English,
             instructions: None,
         }

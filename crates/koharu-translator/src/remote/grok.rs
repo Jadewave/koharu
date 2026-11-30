@@ -6,7 +6,7 @@ use koharu_secrets::ExposeSecret;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use super::send_json;
+use super::{Chat, send_json};
 use crate::{
     GenerationConfig, Model, Provider, Result, TranslationRequest, backend::encode_image,
     display_name, prompt,
@@ -46,6 +46,75 @@ pub(super) async fn translate(
         })
         .context("Grok returned no output text")?;
     Ok(prompt::translations("grok", &text, &request.segments)?)
+}
+
+/// Asks the model for a JSON answer: the analysis of the work. The schema is not strict: it
+/// leaves properties optional, which strict structured outputs do not allow.
+pub(super) async fn chat_json(
+    client: &Client,
+    model: &str,
+    generation: &GenerationConfig,
+    chat: Chat,
+) -> Result<String> {
+    let api_key = koharu_secrets::get("grok")?.context("grok API key is not configured")?;
+    let user_content = if chat.images.is_empty() {
+        InputContent::Text(chat.user)
+    } else {
+        let mut parts = vec![InputPart::Text { text: chat.user }];
+        parts.extend(
+            chat.images
+                .into_iter()
+                .map(|image_url| InputPart::Image { image_url }),
+        );
+        InputContent::Parts(parts)
+    };
+    let body = Request {
+        model,
+        input: [
+            InputMessage {
+                role: "system",
+                content: InputContent::Text(chat.system),
+            },
+            InputMessage {
+                role: "user",
+                content: user_content,
+            },
+        ],
+        store: false,
+        temperature: generation.temperature,
+        top_p: generation.top_p,
+        max_output_tokens: generation.max_tokens,
+        reasoning: match generation.reasoning {
+            Some(true) => Some(Reasoning { effort: "high" }),
+            Some(false) | None => None,
+        },
+        text: TextConfig {
+            format: TextFormat {
+                kind: "json_schema",
+                name: chat.schema_name,
+                strict: false,
+                schema: chat.schema,
+            },
+        },
+    };
+    let response: Response = send_json(
+        "grok",
+        client
+            .post(RESPONSES_URL)
+            .bearer_auth(api_key.expose_secret())
+            .json(&body),
+    )
+    .await?;
+    Ok(response
+        .output
+        .into_iter()
+        .flat_map(|item| item.content)
+        .find_map(|content| {
+            (content.kind == "output_text")
+                .then_some(content.text)
+                .flatten()
+        })
+        .context("Grok returned no output text")?)
 }
 
 pub(super) async fn models(client: &Client) -> Result<Vec<Model>> {

@@ -265,6 +265,13 @@ pub(crate) fn encode_image_lossless(image: &DynamicImage) -> anyhow::Result<Stri
     Ok(format!("data:image/webp;base64,{}", STANDARD.encode(&*encoded)))
 }
 
+/// The base64 bytes of a picture made by `encode_image_lossless`, for the APIs that take the
+/// media type (`image/webp`) and the data apart.
+pub(crate) fn lossless_data(url: &str) -> anyhow::Result<&str> {
+    url.strip_prefix("data:image/webp;base64,")
+        .context("the picture is not a lossless WebP data URL")
+}
+
 /// One entry of the glossary built while translating: a name, a recurring term, a
 /// character profile, or how one character addresses another. It is replayed to every model that translates later pages.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -5,6 +5,7 @@ import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ModelPicker } from '@/components/controls/ModelPicker'
+import { AnalysisPreferences } from '@/components/preferences/AnalysisPreferences'
 import { GenerationPreferences } from '@/components/preferences/GenerationPreferences'
 import {
   PreferencePage,
@@ -109,6 +110,13 @@ export function TranslationPreferences({
           </Popover>
         </PreferenceRow>
       </PreferenceSection>
+
+      <AnalysisPreferences
+        value={value.analysis}
+        modelChoices={modelChoices}
+        providers={providers}
+        onChange={(analysis) => onChange({ ...value, analysis })}
+      />
 
       <GenerationPreferences
         value={value.generation}

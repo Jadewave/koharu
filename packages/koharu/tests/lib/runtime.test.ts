@@ -22,6 +22,7 @@ const preferences: Preferences = {
         reasoning: false,
       },
       generation: { vision: true, reasoning: true },
+      analysis: null,
       target_language: 'en-US',
       instructions: null,
     },

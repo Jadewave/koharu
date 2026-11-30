@@ -37,7 +37,7 @@ pub(super) struct Processor {
     /// by text content: the source they were made from, and the translation. Each page takes
     /// its own when its turn comes.
     pending: Mutex<BTreeMap<EntityId, (String, String)>>,
-    /// What the vision models learned about each page before the translation began: the
+    /// What the analysis model learned about each page before the translation began: the
     /// notes the translation model reads with the page and the corrections of its OCR text.
     analysis: Mutex<BTreeMap<EntityId, PageAnalysis>>,
 }
@@ -69,10 +69,11 @@ impl Processor {
         self.config.model.provider == koharu_translator::Provider::Local
     }
 
-    /// Lets the vision models of the analysis read every page (picture and OCR text) before
-    /// any page is translated: they write the glossary of the whole work and the notes for
-    /// every page. Returns whether any page was read; a failure never fails the run, the pages
-    /// are then translated as they were without it.
+    /// Lets the analysis model the user chose read every page (picture and OCR text) before any
+    /// page is translated: it writes the glossary of the whole work and the notes for every
+    /// page. With no analysis model chosen nothing is read here, and the translation model reads
+    /// each page itself. Returns whether any page was read; a failure never fails the run, the
+    /// pages are then translated as they were without it.
     pub(super) async fn analyze_work(
         &self,
         project: &str,
@@ -83,9 +84,9 @@ impl Processor {
         self.pending().clear();
         self.analysis().clear();
         self.translator.reset_token_usage();
-        if !self.translator.analysis_enabled() {
+        let Some(selection) = self.config.analysis.as_ref() else {
             return false;
-        }
+        };
         let mut order = Vec::new();
         let mut pages = Vec::new();
         for input in &inputs {
@@ -129,7 +130,7 @@ impl Processor {
         }
         match self
             .translator
-            .analyze_work(project, self.config.target_language, &pages, stop)
+            .analyze_work(project, self.config.target_language, selection, &pages, stop)
             .await
         {
             Ok(results) => {
