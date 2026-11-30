@@ -123,8 +123,16 @@ impl InpaintModel {
             .unsqueeze(0)
             .unsqueeze(0)
             .contiguous();
-        let model_image = pad_img_to_modulo(image_tensor.to_kind(Kind::Float) / 255.0, 8);
-        let model_mask = pad_img_to_modulo(mask_tensor.gt(0.0).to_kind(Kind::Float), 8);
+        // On MPS the backend compiles and keeps a graph for each operator at each input shape, about
+        // 27 for a run here, so windows of any size ran out of memory after some 600 of them
+        // (koharu-rs/koharu#1295). A multiple of 128 leaves at most 49 shapes within a crop of 800.
+        let modulo = if matches!(image_tensor.device(), Device::Mps) {
+            128
+        } else {
+            8
+        };
+        let model_image = pad_img_to_modulo(image_tensor.to_kind(Kind::Float) / 255.0, modulo);
+        let model_mask = pad_img_to_modulo(mask_tensor.gt(0.0).to_kind(Kind::Float), modulo);
         let output = model
             .forward(&model_image, &model_mask)
             .narrow(2, 0, i64::from(height))

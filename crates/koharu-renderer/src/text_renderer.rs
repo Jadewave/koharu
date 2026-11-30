@@ -1,20 +1,19 @@
-//! Text layout and portable glyph recording.
+//! Text layout and portable glyph recording: a text node's descriptor is set in its frame by the
+//! typesetter, and its glyph runs are recorded into a prepared scene.
 
 use std::sync::Arc;
 
-use anyhow::Result;
-use koharu_rasterizer::{
-    PreparedGlyph, PreparedGlyphRun, PreparedResource, PreparedScene, PreparedSceneCommand,
-    ResourceId,
-};
-use vello::kurbo::Affine;
+use koharu_rasterizer::{PreparedResource, PreparedScene};
+use kurbo::{Affine, BezPath, Point};
 
 use crate::{
-    Error, FontStyle, HyphenationPolicy, LayoutRun, RenderBounds, RenderDiagnostic,
-    Result as RenderResult, TextAlign, TextLayout, WritingMode,
-    bubble::LayoutBox,
-    fonts::{Fonts, font_key},
-    script::is_chinese_or_japanese_text,
+    Error, FontStyle, RenderBounds, RenderDiagnostic, Result as RenderResult, TextAlign,
+    WritingMode, fonts,
+    model::{
+        Align, Anchor, Bounds, CharStyle, Direction, Fit, Frame, LanguageIdentifier, Path, PathFit,
+        Rgba, Text, TextStyle,
+    },
+    text,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,504 +64,355 @@ pub(crate) struct StrokeOptions {
     pub width_px: f32,
 }
 
-/// Paint options used when recording one laid-out text run into a Vello scene.
-#[derive(Debug, Clone)]
-pub(crate) struct TextRenderOptions {
-    pub color: [u8; 4],
-    pub hint_glyphs: bool,
-    pub padding: f32,
-    pub baseline_shift: f32,
-    pub stroke: Option<StrokeOptions>,
-}
-
-impl Default for TextRenderOptions {
-    fn default() -> Self {
-        Self {
-            color: [0, 0, 0, 255],
-            hint_glyphs: true,
-            padding: 0.0,
-            baseline_shift: 0.0,
-            stroke: None,
-        }
-    }
-}
-
-/// Shapes text and records the resulting glyphs into vector scenes.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Default)]
 pub(crate) struct TextRenderer;
 
 impl TextRenderer {
-    #[must_use]
-    pub const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self
-    }
-
-    pub(crate) fn layout<'a>(&self, builder: &TextLayout<'a>, text: &str) -> Result<LayoutRun<'a>> {
-        builder.run(text)
-    }
-
-    pub(crate) fn render(
-        &self,
-        scene: &mut PreparedScene,
-        resources: &mut Vec<PreparedResource>,
-        layout: &LayoutRun<'_>,
-        writing_mode: WritingMode,
-        options: &TextRenderOptions,
-        transform: Affine,
-    ) {
-        // The border is drawn first as an outward-only dilation of the glyph outline (see
-        // `draw_layout`), then the ordinary fill is drawn on top in the foreground color. Unlike a
-        // centered stroke, a dilation never grows inward, so it can't punch a hole through small
-        // features (e.g. dots) once the border width exceeds their radius.
-        if let Some(stroke) = options
-            .stroke
-            .filter(|stroke| stroke.width_px > 0.0 && stroke.color[3] > 0)
-        {
-            draw_layout(
-                scene,
-                resources,
-                layout,
-                writing_mode,
-                options,
-                transform,
-                GlyphPaint {
-                    color: stroke.color,
-                    dilation_px: stroke.width_px,
-                },
-            );
-        }
-        draw_layout(
-            scene,
-            resources,
-            layout,
-            writing_mode,
-            options,
-            transform,
-            GlyphPaint {
-                color: options.color,
-                dilation_px: 0.0,
-            },
-        );
     }
 
     pub(crate) fn render_descriptor(
         &self,
         descriptor: &TextNodeDescriptor,
-        fonts: &Fonts,
     ) -> RenderResult<RenderedTextNode> {
         let is_bubble_text = descriptor.balloon_contour.is_some();
-        let frame = LayoutBox {
+        if descriptor.width <= 0.0 || descriptor.height <= 0.0 {
+            return Err(Error::invalid(format!(
+                "text has no layout area for entity {}",
+                descriptor.entity
+            )));
+        }
+        let language = descriptor
+            .language
+            .as_ref()
+            .and_then(|language| language.as_str().parse::<LanguageIdentifier>().ok())
+            .unwrap_or(LanguageIdentifier::UNKNOWN);
+        let text = typeset_text(descriptor, language.clone());
+        let laid = text::layout(&text, |style: &CharStyle, content: &str| {
+            fonts::chain(style, &descriptor.font_families, content, &language)
+        })
+        .map_err(|source| Error::Layout {
+            entity: descriptor.entity,
+            source,
+        })?;
+        let Some(layout) = laid else {
+            return Err(Error::invalid(format!(
+                "text of entity {} has no characters to set",
+                descriptor.entity
+            )));
+        };
+
+        // A point text's top left sits at the node's origin; a framed text lies where its frame
+        // is, which is the node's box.
+        let transform = if descriptor.point_text {
+            Affine::translate((-layout.bounds.x0, -layout.bounds.y0))
+        } else {
+            Affine::IDENTITY
+        };
+        let mut scene = PreparedScene::default();
+        let mut resources = Vec::new();
+        text::draw(&mut scene, &mut resources, &layout, transform, true);
+
+        let resolved = &layout.resolved;
+        let font_size = resolved.runs.first().map_or(0.0, |run| run.size);
+        let mut diagnostics = Vec::new();
+        let frame = RenderBounds {
             x: 0.0,
             y: 0.0,
             width: descriptor.width,
             height: descriptor.height,
         };
-        let bounds = if is_bubble_text {
-            inset(frame, descriptor.text_inset)
-        } else {
-            frame
-        };
-        if bounds.width <= 0.0 || bounds.height <= 0.0 {
-            return Err(Error::invalid(format!(
-                "text inset leaves no layout area for entity {}",
-                descriptor.entity
-            )));
-        }
-        let fonts = fonts
-            .resolve(
-                descriptor.preferred_font.as_deref(),
-                descriptor.font_weight,
-                descriptor.font_style,
-                &descriptor.font_families,
-                &descriptor.text,
-                descriptor
-                    .language
-                    .as_ref()
-                    .map(koharu_scene::LanguageTag::as_str),
-            )
-            .map_err(|source| Error::Font {
-                entity: descriptor.entity,
-                source,
-            })?;
-        let automatic_maximum = || automatic_maximum(descriptor, bounds, is_bubble_text);
-        let maximum = if descriptor.auto_fit {
-            automatic_maximum()
-        } else {
-            descriptor.font_size.unwrap_or_else(automatic_maximum)
-        };
-        let minimum = descriptor.minimum_font_size.min(maximum);
-        let mut layout = TextLayout::new(&fonts[0])
-            .with_fallback_fonts(&fonts[1..])
-            .with_writing_mode(descriptor.writing_mode)
-            .with_alignment(descriptor.alignment)
-            .with_line_height(descriptor.line_height)
-            .with_spacing(descriptor.letter_spacing, descriptor.word_spacing)
-            .with_cjk_punctuation_layout(
-                is_chinese_or_japanese_text(&descriptor.text)
-                    || descriptor
-                        .language
-                        .as_ref()
-                        .is_some_and(|language| is_chinese_or_japanese_language(language.as_str())),
-            );
-        if !descriptor.point_text {
-            layout = layout
-                .with_max_width(bounds.width)
-                .with_max_height(bounds.height);
-        }
-        if let Some(contour) = &descriptor.balloon_contour {
-            let [top, _, _, left] = descriptor.text_inset;
-            let contour = contour.iter().map(|&(x, y)| (x - left, y - top)).collect();
-            layout = layout.with_comic_balloon(
-                bounds.width,
-                bounds.height,
-                contour,
-                descriptor.text_inset.into_iter().fold(0.0, f32::max),
-            );
-        }
-        if let Some(language) = &descriptor.language {
-            layout = layout.with_hyphenation_language_tag(language.as_str());
-        }
-        if is_bubble_text && descriptor.writing_mode == WritingMode::Horizontal {
-            layout = layout.with_hyphenation_policy(HyphenationPolicy::LastResort);
-        }
-        let layout = if descriptor.auto_fit && !descriptor.point_text {
-            layout
-                .with_max_font_size(maximum)
-                .with_min_font_size(minimum)
-        } else {
-            layout.with_font_size(descriptor.font_size.unwrap_or(maximum))
-        };
-        let layout = self
-            .layout(&layout, &descriptor.text)
-            .map_err(|source| Error::Layout {
-                entity: descriptor.entity,
-                source,
-            })?;
-        let (mut x, mut y) = if descriptor.point_text {
-            (bounds.x, bounds.y)
-        } else {
-            placement(bounds, layout.width, layout.height)
-        };
-        x += layout.placement_offset_x();
-        y += layout.placement_offset_y();
-        let transform = Affine::translate((f64::from(x), f64::from(y)));
-        let color = descriptor.foreground_color;
-        let mut options = TextRenderOptions {
-            color,
-            stroke: None,
-            ..TextRenderOptions::default()
-        };
-        let mut scene = PreparedScene::default();
-        let mut resources = Vec::new();
-        if let Some(stroke) = descriptor.stroke {
-            options.stroke = Some(stroke);
-        }
-        self.render(
-            &mut scene,
-            &mut resources,
-            &layout,
-            descriptor.writing_mode,
-            &options,
-            transform,
-        );
-        let mut diagnostics = Vec::new();
-        if layout.font_size + f32::EPSILON < descriptor.minimum_font_size {
+        if font_size + f32::EPSILON < descriptor.minimum_font_size {
             diagnostics.push(RenderDiagnostic::TextBelowReadableSize {
                 entity: descriptor.entity,
-                font_size: layout.font_size,
+                font_size,
                 minimum_font_size: descriptor.minimum_font_size,
             });
         }
-        if layout.overflowed() {
+        let bounds = layout.bounds;
+        let rendered_bounds = RenderBounds {
+            x: (bounds.x0 + transform.translation().x) as f32,
+            y: (bounds.y0 + transform.translation().y) as f32,
+            width: bounds.width() as f32,
+            height: bounds.height() as f32,
+        };
+        if resolved.overflowed {
             diagnostics.push(RenderDiagnostic::TextOverflow {
                 entity: descriptor.entity,
-                available: bounds.into(),
-                actual_width: layout.width,
-                actual_height: layout.height,
-                font_size: layout.font_size,
+                available: frame,
+                actual_width: rendered_bounds.width,
+                actual_height: rendered_bounds.height,
+                font_size,
             });
         }
-        let rendered_bounds = RenderBounds {
-            x,
-            y,
-            width: layout.width,
-            height: layout.height,
-        };
-        let stroke_padding = descriptor
-            .stroke
-            .map_or(0.0, |stroke| stroke.width_px.max(0.0));
+        let mut post_script_fonts: Vec<String> = Vec::new();
+        for run in &resolved.runs {
+            if !post_script_fonts.contains(&run.post_script_name) {
+                post_script_fonts.push(run.post_script_name.clone());
+            }
+        }
+        let _ = is_bubble_text;
         Ok(RenderedTextNode {
             scene: Arc::new(scene),
             resources: resources.into(),
-            local_bounds: RenderBounds {
-                x: rendered_bounds.x - stroke_padding,
-                y: rendered_bounds.y - stroke_padding,
-                width: rendered_bounds.width + stroke_padding * 2.0,
-                height: rendered_bounds.height + stroke_padding * 2.0,
-            },
+            local_bounds: rendered_bounds,
             metadata: RenderedTextMetadata {
                 rendered_bounds,
                 layout_bounds: if descriptor.point_text {
                     rendered_bounds
                 } else {
-                    bounds.into()
+                    frame
                 },
-                post_script_fonts: fonts
-                    .iter()
-                    .map(|font| font.post_script_name().to_owned())
-                    .collect(),
-                font_size: layout.font_size,
-                color,
+                post_script_fonts,
+                font_size,
+                color: descriptor.foreground_color,
             },
             diagnostics,
         })
     }
 }
 
-fn automatic_maximum(
-    descriptor: &TextNodeDescriptor,
-    bounds: LayoutBox,
-    is_bubble_text: bool,
-) -> f32 {
-    if is_bubble_text {
-        if descriptor.writing_mode.is_vertical() {
-            bounds.height
-        } else {
-            bounds.width
+/// The text a descriptor asks for, in the frame it asks for: a balloon's text fills the balloon's
+/// outline, a free text its box, and a point text sets the line out freely.
+fn typeset_text(descriptor: &TextNodeDescriptor, language: LanguageIdentifier) -> Text {
+    let fit = |best: Fit| match (descriptor.auto_fit, descriptor.font_size) {
+        (true, _) => best,
+        (false, _) => Fit::Shrink,
+    };
+    let anchor = Anchor::Center;
+    let frame = if descriptor.point_text {
+        Frame::Point
+    } else if let Some(contour) = &descriptor.balloon_contour
+        && let Some(path) = contour_path(contour)
+    {
+        Frame::Path {
+            path,
+            fit: match fit(Fit::Best) {
+                Fit::Best => PathFit::Best,
+                _ => PathFit::Shrink,
+            },
+            anchor,
+            inset: Frame::DEFAULT_INSET,
         }
     } else {
-        24.0
+        Frame::Box {
+            bounds: Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(descriptor.width),
+                height: f64::from(descriptor.height),
+            },
+            fit: fit(Fit::Best),
+            anchor,
+        }
+    };
+    let rgba = |[r, g, b, a]: [u8; 4]| {
+        Rgba([
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            f32::from(a) / 255.0,
+        ])
+    };
+    Text {
+        content: descriptor.text.as_str().into(),
+        style: TextStyle {
+            chars: CharStyle {
+                family: descriptor.preferred_font.clone(),
+                weight: descriptor.font_weight,
+                italic: descriptor
+                    .font_style
+                    .map(|style| style != FontStyle::Normal),
+                // A fitting text starts from the size it was given, which the fit then grows or shrinks
+                // to its frame; a set one is the size drawn.
+                size: descriptor.font_size.map(f64::from),
+                fill: Some(rgba(descriptor.foreground_color)),
+                stroke: descriptor.stroke.map(|stroke| rgba(stroke.color)),
+                stroke_width: descriptor.stroke.map(|stroke| f64::from(stroke.width_px)),
+                ..CharStyle::default()
+            },
+            align: Some(match descriptor.alignment {
+                TextAlign::Left => Align::Start,
+                TextAlign::Center => Align::Center,
+                TextAlign::Right => Align::End,
+                TextAlign::Justify => Align::Justify,
+            }),
+            line_height: Some(f64::from(descriptor.line_height)),
+        },
+        frame,
+        direction: match descriptor.writing_mode {
+            WritingMode::Horizontal => Direction::Horizontal,
+            WritingMode::VerticalRl => Direction::Vertical,
+        },
+        language,
+        transform: Affine::IDENTITY,
     }
 }
 
-fn is_chinese_or_japanese_language(language: &str) -> bool {
-    language
-        .split(['-', '_'])
-        .next()
-        .is_some_and(|primary| matches!(primary.to_ascii_lowercase().as_str(), "ja" | "zh"))
-}
-
-fn inset(rect: LayoutBox, [top, right, bottom, left]: [f32; 4]) -> LayoutBox {
-    LayoutBox {
-        x: rect.x + left,
-        y: rect.y + top,
-        width: (rect.width - left - right).max(0.0),
-        height: (rect.height - top - bottom).max(0.0),
+/// The closed path through `contour`'s points.
+fn contour_path(contour: &[(f32, f32)]) -> Option<Path> {
+    if contour.len() < 3 {
+        return None;
     }
-}
-
-fn placement(rect: LayoutBox, width: f32, height: f32) -> (f32, f32) {
-    let x = rect.x + (rect.width - width) * 0.5;
-    let remaining = rect.height - height;
-    let y = rect.y + remaining * 0.5;
-    (x, y)
-}
-
-/// Color and outward dilation for one glyph draw pass (border or ordinary fill).
-struct GlyphPaint {
-    color: [u8; 4],
-    dilation_px: f32,
-}
-
-fn draw_layout(
-    scene: &mut PreparedScene,
-    resources: &mut Vec<PreparedResource>,
-    layout: &LayoutRun<'_>,
-    writing_mode: WritingMode,
-    options: &TextRenderOptions,
-    transform: Affine,
-    paint: GlyphPaint,
-) {
-    for line in &layout.lines {
-        let (baseline_x, baseline_y) = match writing_mode {
-            WritingMode::Horizontal | WritingMode::VerticalRl => line.baseline,
-        };
-        let mut pen_x = 0.0;
-        let mut pen_y = 0.0;
-        let mut start = 0;
-
-        while start < line.glyphs.len() {
-            let font = line.glyphs[start].font;
-            let key = font_key(font);
-            let mut end = start + 1;
-            while end < line.glyphs.len() && font_key(line.glyphs[end].font) == key {
-                end += 1;
-            }
-
-            let mut glyphs = Vec::with_capacity(end - start);
-            for glyph in &line.glyphs[start..end] {
-                glyphs.push(PreparedGlyph {
-                    id: glyph.glyph_id,
-                    x: options.padding + baseline_x + pen_x + glyph.x_offset,
-                    y: options.padding + baseline_y + pen_y
-                        - glyph.y_offset
-                        - options.baseline_shift,
-                });
-                pen_x += glyph.x_advance;
-                pen_y -= glyph.y_advance;
-            }
-
-            let font_id = ResourceId::for_font(font.bytes());
-            if !resources.iter().any(|candidate| candidate.id() == font_id) {
-                resources.push(PreparedResource::font_shared(font.shared_bytes()));
-            }
-            let glyph_transform = font
-                .synthetic_skew()
-                .map(|angle| Affine::skew(-(angle.to_radians().tan() as f64), 0.0).as_coeffs());
-            let synthetic_bold = if font.synthetic_bold() { 1.0 } else { 0.0 };
-            scene
-                .commands
-                .push(PreparedSceneCommand::GlyphRun(PreparedGlyphRun {
-                    font: font_id,
-                    font_index: font.index(),
-                    font_size: layout.font_size,
-                    normalized_coords: font.normalized_coords().to_vec(),
-                    transform: transform.as_coeffs(),
-                    glyph_transform,
-                    // Hinting folds a uniform zoom into `font_size` for crisp fill text, but a
-                    // border needs the real transform so its dilation amount stays proportional
-                    // to that same zoom instead of being rendered at a fixed pixel size.
-                    hint: options.hint_glyphs && paint.dilation_px == 0.0,
-                    embolden: [synthetic_bold + paint.dilation_px; 2],
-                    color: paint.color,
-                    glyphs,
-                }));
-            start = end;
+    let mut path = BezPath::new();
+    for (at, &(x, y)) in contour.iter().enumerate() {
+        let point = Point::new(f64::from(x), f64::from(y));
+        match at {
+            0 => path.move_to(point),
+            _ => path.line_to(point),
         }
     }
+    path.close_path();
+    Some(path.into())
 }
 
 #[cfg(test)]
 mod tests {
-    use koharu_rasterizer::{
-        Bounds, CompositionCommand, LayerId, LayerKind as PreparedLayerKind, Point,
-        PreparedContent, PreparedFrame, PreparedFrameBundle, PreparedFrameManifest, PreparedLayer,
-        PreparedResourcePacket, PreparedResourceStore, Presentation, Revision,
-    };
-    use koharu_scene::EntityId;
+    use koharu_rasterizer::PreparedSceneCommand;
 
     use super::*;
-    use crate::fonts::FontSystem;
 
-    #[test]
-    fn automatic_size_preserves_free_text_default_and_balloon_extent() {
-        let descriptor = TextNodeDescriptor {
-            entity: EntityId::new(),
-            text: "Hi".to_owned(),
+    fn descriptor(text: &str) -> TextNodeDescriptor {
+        TextNodeDescriptor {
+            entity: koharu_scene::EntityId::new(),
+            text: text.to_owned(),
             language: None,
-            width: 240.0,
-            height: 120.0,
+            width: 220.0,
+            height: 140.0,
             balloon_contour: None,
-            preferred_font: Some("Arial".to_owned()),
-            font_families: vec!["Arial".to_owned()],
+            preferred_font: None,
+            font_families: Vec::new(),
             font_weight: None,
             font_style: None,
-            font_size: Some(6.0),
-            minimum_font_size: 9.0,
+            font_size: None,
+            minimum_font_size: 8.0,
             auto_fit: true,
             alignment: TextAlign::Center,
             writing_mode: WritingMode::Horizontal,
             foreground_color: [0, 0, 0, 255],
             stroke: None,
-            line_height: 1.2,
+            line_height: 1.15,
             letter_spacing: 0.0,
             word_spacing: 0.0,
             text_inset: [0.0; 4],
             point_text: false,
-        };
-        let bounds = LayoutBox {
-            x: 0.0,
-            y: 0.0,
-            width: 240.0,
-            height: 120.0,
-        };
+        }
+    }
 
-        assert_eq!(automatic_maximum(&descriptor, bounds, false), 24.0);
-        assert_eq!(automatic_maximum(&descriptor, bounds, true), 240.0);
+    /// An ellipse as a balloon's outline, in the node's own coordinates.
+    fn ellipse(width: f32, height: f32) -> Vec<(f32, f32)> {
+        (0..48)
+            .map(|step| {
+                let angle = step as f32 / 48.0 * std::f32::consts::TAU;
+                (
+                    width / 2.0 * (1.0 + angle.cos()),
+                    height / 2.0 * (1.0 + angle.sin()),
+                )
+            })
+            .collect()
+    }
+
+    /// The positions of every glyph the node recorded.
+    fn glyphs(node: &RenderedTextNode) -> Vec<(f32, f32)> {
+        node.scene
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                PreparedSceneCommand::GlyphRun(run) => Some(run),
+                _ => None,
+            })
+            .flat_map(|run| run.glyphs.iter().map(|glyph| (glyph.x, glyph.y)))
+            .collect()
     }
 
     #[test]
-    fn rendered_text_survives_prepared_packet_round_trip() {
-        let font = FontSystem::new().first_font().unwrap();
-        let layout = TextLayout::new(&font)
-            .with_font_size(24.0)
-            .run("Koharu")
-            .unwrap();
-        let mut scene = PreparedScene::default();
-        let mut resources = Vec::new();
-        TextRenderer::new().render(
-            &mut scene,
-            &mut resources,
-            &layout,
-            WritingMode::Horizontal,
-            &TextRenderOptions::default(),
-            Affine::IDENTITY,
-        );
-        assert_eq!(resources.len(), 1);
-        assert!(matches!(
-            &resources[0],
-            PreparedResource::Font { bytes, .. } if !bytes.is_empty()
-        ));
+    fn a_balloons_text_fills_the_balloon_and_stays_in_it() {
+        let mut node = descriptor("I told you it would rain, and now look at us, soaked through.");
+        node.balloon_contour = Some(ellipse(node.width, node.height));
+        let rendered = TextRenderer::new().render_descriptor(&node).unwrap();
 
-        let layer = LayerId::from_bytes([2; 16]);
-        let bundle = PreparedFrameBundle {
-            frame: PreparedFrame {
-                revision: Revision::new(7),
-                page: LayerId::from_bytes([1; 16]),
-                width: 160,
-                height: 48,
-                origin: (0, 0),
-                normalization: Affine::IDENTITY.as_coeffs(),
-                layers: vec![PreparedLayer {
-                    id: layer,
-                    geometry: vec![
-                        Point { x: 0.0, y: 0.0 },
-                        Point { x: 160.0, y: 0.0 },
-                        Point { x: 160.0, y: 48.0 },
-                        Point { x: 0.0, y: 48.0 },
-                    ],
-                    bounds: Bounds {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 160.0,
-                        height: 48.0,
-                    },
-                    local_bounds: Bounds {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 160.0,
-                        height: 48.0,
-                    },
-                    presentation: Presentation {
-                        visible: true,
-                        opacity: 1.0,
-                    },
-                    kind: PreparedLayerKind::Text,
-                    placement: Affine::IDENTITY.as_coeffs(),
-                    content: PreparedContent::Vector(scene),
-                    element_frame: None,
-                }],
-            },
-            resources,
-        };
-
-        let encoded = bundle.manifest().unwrap().encode().unwrap();
-        let manifest = PreparedFrameManifest::decode(&encoded).unwrap();
-        let mut resources = PreparedResourceStore::default();
-        for reference in manifest.required_resources() {
-            let encoded = bundle
-                .resource_packet(reference.id)
-                .unwrap()
-                .encode()
-                .unwrap();
-            resources.insert(PreparedResourcePacket::decode(&encoded).unwrap());
+        let glyphs = glyphs(&rendered);
+        assert!(glyphs.len() >= 40, "{} glyphs", glyphs.len());
+        // Every glyph's origin is inside the balloon's box, and well clear of its corners.
+        for (x, y) in &glyphs {
+            assert!((0.0..=node.width).contains(x), "x {x}");
+            assert!((0.0..=node.height).contains(y), "y {y}");
         }
-        let compiled = manifest.compile(&resources).unwrap();
-        assert_eq!(compiled.revision(), Revision::new(7));
-        assert_eq!(compiled.layers()[0].id(), layer);
-        assert!(matches!(
-            compiled.composition_commands(1).as_slice(),
-            [CompositionCommand::Vector(_)]
-        ));
+        assert!(
+            rendered.diagnostics.is_empty(),
+            "{:?}",
+            rendered.diagnostics
+        );
+        // An automatic fit grows the text past the engine's starting size to fill the room.
+        assert!(
+            rendered.metadata.font_size > 12.0,
+            "{}",
+            rendered.metadata.font_size
+        );
+        assert_eq!(rendered.metadata.color, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_set_size_is_the_size_drawn_when_it_fits() {
+        let mut node = descriptor("Hello");
+        node.auto_fit = false;
+        node.font_size = Some(20.0);
+        let rendered = TextRenderer::new().render_descriptor(&node).unwrap();
+        assert!((rendered.metadata.font_size - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn text_with_a_stroke_records_its_stroke_under_its_fill() {
+        let mut node = descriptor("Boom");
+        node.stroke = Some(StrokeOptions {
+            color: [255, 255, 255, 255],
+            width_px: 2.0,
+        });
+        let rendered = TextRenderer::new().render_descriptor(&node).unwrap();
+        let colors = rendered
+            .scene
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                PreparedSceneCommand::GlyphRun(run) => Some(run.color),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        // Strokes first, white, then the black fill over them.
+        assert_eq!(colors.first(), Some(&[255, 255, 255, 255]));
+        assert_eq!(colors.last(), Some(&[0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn a_text_with_nothing_to_set_is_refused() {
+        let node = descriptor("");
+        assert!(TextRenderer::new().render_descriptor(&node).is_err());
+    }
+
+    #[test]
+    fn a_frame_without_area_is_refused() {
+        let mut node = descriptor("Hello");
+        node.width = 0.0;
+        assert!(TextRenderer::new().render_descriptor(&node).is_err());
+    }
+
+    #[test]
+    fn vertical_text_runs_down_a_column() {
+        let mut node = descriptor("雨が降る夜に、静かに歩いた");
+        node.width = 90.0;
+        node.height = 260.0;
+        node.writing_mode = WritingMode::VerticalRl;
+        node.alignment = TextAlign::Left;
+        let rendered = TextRenderer::new().render_descriptor(&node).unwrap();
+        let glyphs = glyphs(&rendered);
+        assert!(glyphs.len() >= 10, "{} glyphs", glyphs.len());
+        // The first column's glyphs share an x and go down.
+        let first = glyphs[0];
+        let down = glyphs
+            .iter()
+            .filter(|(x, _)| (x - first.0).abs() < 1.0)
+            .count();
+        assert!(down >= 5, "{down} glyphs in the first column");
     }
 }

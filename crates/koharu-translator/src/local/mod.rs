@@ -22,6 +22,14 @@ const MAX_MISSING_RETRIES: u32 = 2;
 
 /// Upper bound for the tokens of one glossary update.
 const GLOSSARY_MAX_TOKENS: usize = 900;
+/// Output tokens kept per segment: its id, a speaker such as `A>B: em - anh`, and the
+/// translated text of a speech bubble.
+const TOKENS_PER_SEGMENT: usize = 60;
+
+/// A page image costs about this many tokens at most. Encoding the image is the slowest part
+/// of a page on a CPU and the cost grows with the token count; the image only has to show who
+/// speaks, because the text comes from the OCR.
+const IMAGE_MAX_TOKENS: i32 = 700;
 
 /// The partial output is checked for a repetition loop every 16 generated tokens.
 const LOOP_CHECK_MASK: usize = 15;
@@ -43,6 +51,9 @@ fn stop_on_loop(chunk: TokenChunk<'_>) -> anyhow::Result<GenerationControl> {
 pub struct LocalTranslator {
     descriptor: LocalModelDescriptor,
     llm: Arc<Llm>,
+    /// The `speaker` the model wrote for each source line of the last pages, by source text.
+    /// `Translator` takes it after a page and decides what to keep (see `address`).
+    speakers: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl LocalTranslator {
@@ -58,7 +69,9 @@ impl LocalTranslator {
             .with_context(|| format!("unknown local translator '{model}'"))?;
         let resolved = descriptor.resolve(selection).await?;
         let options = LoadOptions {
-            mtmd: resolved.projector.map(MtmdOptions::new),
+            mtmd: resolved
+                .projector
+                .map(|projector| MtmdOptions::new(projector).with_image_token_range(-1, IMAGE_MAX_TOKENS)),
             ..LoadOptions::default()
         };
         let llm = Llm::load_with_options(device, resolved.model, options)
@@ -73,7 +86,16 @@ impl LocalTranslator {
         Ok(Self {
             descriptor,
             llm: Arc::new(llm),
+            speakers: std::sync::Mutex::default(),
         })
+    }
+
+    /// The speakers the model wrote since the last call, by source text; empties the record.
+    pub(crate) fn take_speakers(&self) -> std::collections::HashMap<String, String> {
+        self.speakers
+            .lock()
+            .map(|mut seen| std::mem::take(&mut *seen))
+            .unwrap_or_default()
     }
 
     pub(crate) async fn translate(
@@ -110,13 +132,9 @@ impl LocalTranslator {
                 attempt,
                 "local translation skipped segments; translating them again"
             );
-            let mut retry = request.clone();
-            // Encoding the page image on CPU takes minutes, so retries are text only.
-            retry.image = None;
-            retry.segments = missing
-                .iter()
-                .map(|&index| request.segments[index].clone())
-                .collect();
+            // Encoding the page images on CPU takes minutes, so retries are text only.
+            let mut retry = request.select(&missing);
+            retry.drop_images();
             let mut retry_options = options.clone();
             retry_options.seed = retry_options.seed.wrapping_add(attempt);
             let (retried, still_missing) = self.generate(&retry, reasoning, &retry_options).await?;
@@ -149,16 +167,27 @@ impl LocalTranslator {
         reasoning: bool,
         options: &GenerationOptions,
     ) -> Result<(Vec<String>, Vec<usize>)> {
-        let image = request.image.clone();
-        let prompt = self.render_prompt(request, reasoning)?;
-        let schema = prompt::output_schema(request.segments.len());
+        let images: Vec<_> = if request.page_images.is_empty() {
+            request.image.iter().cloned().collect()
+        } else {
+            request.page_images.clone()
+        };
+        let (prompt, shared_prefix) = self.render_prompt(request, reasoning)?;
+        let schema = prompt::request_schema(request);
         let llm = Arc::clone(&self.llm);
-        let options = options.clone();
+        let mut options = options.clone();
+        // Each segment needs room for its id, its speaker and its text, so a request with
+        // many segments (several pages) must not be cut off by the single page limit.
+        options.max_tokens = options
+            .max_tokens
+            .max(request.segments.len() * TOKENS_PER_SEGMENT + 64);
         let output = tokio_rayon::spawn(move || {
-            let input = image.as_deref().map_or_else(
-                || Input::new(&prompt),
-                |image| Input::new(&prompt).with_image(image),
-            );
+            // The instructions at the start of the prompt are the same on every page: the model
+            // reads them once and keeps what it computed.
+            let mut input = Input::new(&prompt).with_shared_prefix(shared_prefix);
+            for image in &images {
+                input = input.with_image(&**image);
+            }
             llm.inference_with_json_schema_callback(&input, &options, &schema, stop_on_loop)
         })
         .await?;
@@ -171,6 +200,42 @@ impl LocalTranslator {
             reasoning,
             "local generation finished"
         );
+        // Shows the speakers the model decided on; `parent: None` prints it right away.
+        tracing::debug!(parent: None, response = %output.text, "local translation response");
+        if request.wants_speaker() {
+            // What the model decided about who speaks to whom. It is logged, and recorded for
+            // `Translator`, which only keeps a pair after the translations confirm it, so a
+            // wrong guess cannot become a rule on its own.
+            // The record is by source text, and one text can stand on a page twice (はい, …)
+            // said by two people: what the model wrote for it counts only when both agree,
+            // else it says nothing about either line. A later call (a retry) replaces it.
+            let mut answered: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for (id, speaker) in prompt::speaker_entries(&output.text) {
+                if let Some(source) = request.segments.get(id) {
+                    match answered.get(source) {
+                        Some(known) if *known != speaker => {
+                            answered.insert(source.clone(), String::new());
+                        }
+                        _ => {
+                            answered.insert(source.clone(), speaker);
+                        }
+                    }
+                }
+            }
+            if let Ok(mut seen) = self.speakers.lock() {
+                seen.extend(answered);
+            }
+            let mut decided: Vec<String> = Vec::new();
+            for speaker in prompt::speakers(&output.text) {
+                if !decided.contains(&speaker) {
+                    decided.push(speaker);
+                }
+            }
+            if !decided.is_empty() {
+                tracing::info!(parent: None, speakers = %decided.join(" | "), "speakers decided for this page");
+            }
+        }
         Ok(prompt::parse_translations(
             "local",
             &output.text,
@@ -218,13 +283,7 @@ impl LocalTranslator {
             finish = ?output.finish_reason,
             "local glossary generation finished"
         );
-        // This pass sees OCR lines without page geometry or bubble tails. Never persist
-        // address pairs from it; only the dedicated profile-based address pass may create
-        // directional pairs.
-        Ok(prompt::parse_glossary(&output.text)
-            .into_iter()
-            .filter(|entry| !entry.kind.trim().eq_ignore_ascii_case("address"))
-            .collect())
+        Ok(prompt::parse_glossary(&output.text))
     }
 
     /// Asks the model how the characters address each other, from their profiles. Text only,
@@ -275,14 +334,25 @@ impl LocalTranslator {
             .collect())
     }
 
-    fn render_prompt(&self, request: &TranslationRequest, reasoning: bool) -> Result<String> {
+    /// The chat prompt, and how many of its leading bytes are the instructions that do not
+    /// change from page to page (0 when they cannot be told apart).
+    fn render_prompt(
+        &self,
+        request: &TranslationRequest,
+        reasoning: bool,
+    ) -> Result<(String, usize)> {
         let (system, payload) = prompt::prompts(request)?;
-        let payload = if request.image.is_some() {
-            format!("{}\n{payload}", media_marker())
+        let images = request
+            .page_images
+            .len()
+            .max(usize::from(request.image.is_some()));
+        let payload = if images > 0 {
+            let markers = vec![media_marker(); images].join("\n");
+            format!("{markers}\n{payload}")
         } else {
             payload
         };
-        Ok(self
+        let prompt = self
             .llm
             .render_chat_prompt_with_options(
                 &[ChatMessage::system(system), ChatMessage::user(payload)],
@@ -291,7 +361,12 @@ impl LocalTranslator {
                     enable_thinking: reasoning,
                 },
             )
-            .context("failed to render local translation prompt")?)
+            .context("failed to render local translation prompt")?;
+        let stable = prompt::stable_system(request);
+        let shared_prefix = prompt
+            .find(&stable)
+            .map_or(0, |start| start + stable.len());
+        Ok((prompt, shared_prefix))
     }
 }
 
