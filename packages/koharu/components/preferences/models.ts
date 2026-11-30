@@ -11,16 +11,19 @@ export type ModelStage = Exclude<Stage, 'translation'>
 export type ModelName = PipelineModel['model']
 
 export const modelOptions = {
-  detection: ['koharu-layout-rfdetr-seg-2xl'],
-  ocr: ['paddleocr-vl-1.6', 'manga-ocr', 'baberu-ocr', 'hayai-ocr', 'pp-ocrv6-manga'],
+  detection: ['koharu-layout-highres', 'koharu-layout-rfdetr-seg-2xl'],
+  ocr: ['paddleocr-vl-1.6', 'manga-ocr', 'manga-ocr-ar', 'baberu-ocr', 'hayai-ocr', 'hayai-ocr-v2.7', 'pp-ocrv6-manga'],
   inpainting: ['lama', 'aot-inpainting', 'flux2-klein', 'rorem-mixed'],
 } satisfies Record<ModelStage, ModelName[]>
 
 export const modelNames: Record<ModelName, string> = {
+  'koharu-layout-highres': 'Koharu Layout HighRes',
   'koharu-layout-rfdetr-seg-2xl': 'Koharu Layout RF-DETR Seg 2XL',
   'paddleocr-vl-1.6': 'PaddleOCR-VL 1.6',
   'manga-ocr': 'Manga OCR',
+  'manga-ocr-ar': 'Manga OCR AR',
   'baberu-ocr': 'Baberu OCR',
+  'hayai-ocr-v2.7': 'Hayai OCR v2.7',
   'hayai-ocr': 'Hayai OCR',
   'pp-ocrv6-manga': 'PP-OCRv6 Manga',
   lama: 'LaMa',
@@ -31,12 +34,22 @@ export const modelNames: Record<ModelName, string> = {
 
 export function defaultModel(model: ModelName): PipelineModel {
   switch (model) {
+    case 'koharu-layout-highres':
+      return {
+        model,
+        text_threshold: null,
+        onomatopoeia_threshold: null,
+        bubble_threshold: null,
+        panel_threshold: null,
+      }
     case 'koharu-layout-rfdetr-seg-2xl':
       return { model, text_threshold: null, bubble_threshold: null, panel_threshold: null }
     case 'paddleocr-vl-1.6':
     case 'manga-ocr':
+    case 'manga-ocr-ar':
     case 'baberu-ocr':
     case 'hayai-ocr':
+    case 'hayai-ocr-v2.7':
     case 'pp-ocrv6-manga':
     case 'lama':
     case 'aot-inpainting':
@@ -70,6 +83,15 @@ export function replaceStage(
         detection: model as DetectionModel,
         processor: {
           ...config.processor,
+          'koharu-layout-highres':
+            model.model === 'koharu-layout-highres'
+              ? {
+                  text_threshold: model.text_threshold ?? null,
+                  onomatopoeia_threshold: model.onomatopoeia_threshold ?? null,
+                  bubble_threshold: model.bubble_threshold ?? null,
+                  panel_threshold: model.panel_threshold ?? null,
+                }
+              : (config.processor?.['koharu-layout-highres'] ?? null),
           'koharu-layout-rfdetr-seg-2xl':
             model.model === 'koharu-layout-rfdetr-seg-2xl'
               ? {

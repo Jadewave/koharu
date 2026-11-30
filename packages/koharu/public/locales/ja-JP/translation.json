@@ -383,6 +383,7 @@
       "description": "各ページの処理に使用するモデルとオプションを選択します。",
       "modelLabel": "{{stage}}モデル",
       "options": {
+        "onomatopoeiaThreshold": "オノマトペのしきい値",
         "bubbleThreshold": "吹き出ししきい値",
         "negativePrompt": "ネガティブプロンプト",
         "panelThreshold": "コマしきい値",

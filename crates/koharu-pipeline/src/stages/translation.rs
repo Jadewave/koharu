@@ -223,7 +223,9 @@ impl StageProcessor for Processor {
             edit.observe::<SourceText>(*entity)?;
             edit.observe::<Translation>(*entity)?;
         }
-        for (entity, source) in current.targets {
+        let layers = current.layers;
+        let mut worded = Vec::new();
+        for (index, (entity, source)) in current.targets.into_iter().enumerate() {
             if input
                 .scene
                 .component::<Translation>(entity)?
@@ -236,6 +238,10 @@ impl StageProcessor for Processor {
                 None => silent_text(&source)
                     .unwrap_or_else(|| clean_translation(&source, &source)),
             };
+            worded.push(super::place::Worded {
+                layer: layers[index],
+                words: text.clone(),
+            });
             edit.set(
                 entity,
                 &Translation {
@@ -243,6 +249,11 @@ impl StageProcessor for Processor {
                     language: Some(language.clone()),
                 },
             )?;
+        }
+        // Where the translations lie is a refinement of them: a page whose placement fails keeps
+        // its translations, which the renderer then fits as it always did.
+        if let Err(error) = super::place::place(&input, &mut edit, &worded, &language, &generated).await {
+            tracing::warn!("couldn't place the page's translations: {error:#}");
         }
         finish(edit)
     }
@@ -455,6 +466,8 @@ impl Processor {
 struct PageTexts {
     targets: Vec<(EntityId, String)>,
     boxes: Vec<Option<[f64; 4]>>,
+    /// The text layer showing each target's content.
+    layers: Vec<EntityId>,
 }
 
 impl PageTexts {
@@ -475,6 +488,7 @@ fn page_texts(
     let mut texts = PageTexts {
         targets: Vec::new(),
         boxes: Vec::new(),
+        layers: Vec::new(),
     };
     if let Some(group) = input.scene.page(page)?.text_group()? {
         for layer in group.text_layers()? {
@@ -488,6 +502,7 @@ fn page_texts(
             if !source.text.value.trim().is_empty() {
                 texts.targets.push((content.id(), source.text.value));
                 texts.boxes.push(layer.frame()?.as_ref().and_then(bounds));
+                texts.layers.push(layer.id());
             }
         }
     }

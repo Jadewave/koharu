@@ -18,6 +18,7 @@ ppocr-manga = ["dep:ort"]
 
 [dependencies]
 koharu-diffusion = { workspace = true }
+koharu-leptonica = { workspace = true }
 koharu-llama = { workspace = true, features = ["llguidance"] }
 koharu-runtime = { workspace = true }
 koharu-torch = { workspace = true }
@@ -27,6 +28,7 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 image = { workspace = true }
 imageproc = { workspace = true }
+kurbo = { workspace = true }
 icu_properties = { workspace = true }
 encoding_rs = { workspace = true }
 fast_image_resize = { workspace = true }

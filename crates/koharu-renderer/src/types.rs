@@ -72,3 +72,20 @@ pub enum TextAlign {
     Right,
     Justify,
 }
+
+/// Writing mode for text layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WritingMode {
+    /// Horizontal text, left-to-right, lines flow top-to-bottom.
+    #[default]
+    Horizontal,
+    /// Vertical text, right-to-left columns (traditional CJK).
+    VerticalRl,
+}
+
+impl WritingMode {
+    /// Returns true if the writing mode is vertical.
+    pub const fn is_vertical(self) -> bool {
+        matches!(self, WritingMode::VerticalRl)
+    }
+}
