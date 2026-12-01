@@ -295,6 +295,10 @@ struct Line {
     /// What in the text shows the register: 一人称 and 二人称 words, sentence endings, honorifics.
     #[serde(deserialize_with = "lenient_string")]
     cues: String,
+    /// Who a third-person pronoun (他, 她, 它, あの人, 그녀) or a dropped subject of the line stands
+    /// for, when the line has one; empty otherwise.
+    #[serde(deserialize_with = "lenient_string")]
+    refers_to: String,
     /// Why the line uses other words than the usual pair of its direction (a quarrel, a taunt,
     /// tenderness, a pretence); empty for a line that follows its direction.
     #[serde(deserialize_with = "lenient_string")]
@@ -495,7 +499,7 @@ fn schema(pages: &[(usize, usize)]) -> Value {
                             "enum": numbers,
                             "description": "The number of the page, as listed."
                         },
-                        "scene": text("One or two sentences: where, when and what happens on this page."),
+                        "scene": text("One or two sentences: where, when and what happens on this page. Describe what the picture shows; do not infer where people are or what they do from what the lines say about them."),
                         "page_note": text("What the translator must remember on this page: who is who (by sex, age and look, not by name), what to avoid."),
                         "lines": {
                             "type": "array",
@@ -521,6 +525,7 @@ fn schema(pages: &[(usize, usize)]) -> Value {
                                     "you": text("The word the speaker uses for the listener (the plural for a group)."),
                                     "tone": text("Two or three words."),
                                     "cues": text("What in the text shows the register: I/you words, endings, honorifics."),
+                                    "refers_to": text("Who each third-person pronoun (he, she, they, 他, 她, あの人) or dropped subject of the line stands for, as 'she = the teacher'; empty when there is none."),
                                     "exception": text("Why this line needs other words than the usual pair of its direction; empty otherwise."),
                                     "draft": text("The translation of `text` into the target language, written with the words chosen in self and you; empty for a line with nothing to translate.")
                                 },
@@ -582,6 +587,10 @@ chosen from age, sex, rank, closeness and manner of speaking.
 lettering, the punctuation and the story.
 - cues: what in the text of the line shows the register: the words for I and you (俺, 僕, 私, \
 あたし, お前, 君, あなた), the ending (です/ます, だ, ぜ, わ, ～なさい), the honorific, the title.
+- refers_to: for every third-person pronoun (他, 她, 它, 彼, 彼女, あの人, 그, 그녀) or dropped \
+subject of the line, say who it stands for, by name or by description, as 'she = the teacher'. \
+Decide it from the story and from what the line says about that person, not only from who is \
+drawn nearby or was named in the line before. Empty for a line with none.
 - exception: empty for a line that follows the usual words of its direction. Otherwise the \
 reason in a few words (quarrel, taunt, threat, tenderness, pretence, a talk to a child, quoting \
 someone), and then self and you are the words that this line needs.
@@ -1322,6 +1331,7 @@ struct AnalyzedLine {
     listener_basis: String,
     audience: String,
     cues: String,
+    refers_to: String,
     exception: String,
     /// The first translation of the line, by the model that saw the page.
     draft: String,
@@ -1380,6 +1390,7 @@ impl PageAnalysis {
                 listener_basis: line.listener_basis.clone(),
                 audience: line.audience.clone(),
                 cues: clip(&line.cues, 80),
+                refers_to: clip(&line.refers_to, 80),
                 exception: clip(&line.exception, 60),
                 draft: clip(&line.draft, 800),
                 speaker_who: String::new(),
@@ -1602,6 +1613,9 @@ the segments.",
             }
             if !line.tone.is_empty() {
                 let _ = write!(entry, "; tone: {}", line.tone);
+            }
+            if !line.refers_to.is_empty() {
+                let _ = write!(entry, "; refers to: {}", line.refers_to);
             }
             if !line.exception.is_empty() {
                 let _ = write!(entry, "; differs from their usual words: {}", line.exception);
