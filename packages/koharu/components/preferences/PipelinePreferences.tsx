@@ -110,6 +110,43 @@ function ModelOptions({
 }) {
   const { t } = useTranslation()
   switch (model.model) {
+    case 'koharu-layout-highres':
+      return (
+        <div className='grid grid-cols-4 gap-2'>
+          <NumberField
+            label={t('settings.pipeline.options.textThreshold')}
+            value={model.text_threshold ?? null}
+            min={0}
+            max={1}
+            step={0.05}
+            onChange={(text_threshold) => onChange({ ...model, text_threshold })}
+          />
+          <NumberField
+            label={t('settings.pipeline.options.onomatopoeiaThreshold')}
+            value={model.onomatopoeia_threshold ?? null}
+            min={0}
+            max={1}
+            step={0.05}
+            onChange={(onomatopoeia_threshold) => onChange({ ...model, onomatopoeia_threshold })}
+          />
+          <NumberField
+            label={t('settings.pipeline.options.bubbleThreshold')}
+            value={model.bubble_threshold ?? null}
+            min={0}
+            max={1}
+            step={0.05}
+            onChange={(bubble_threshold) => onChange({ ...model, bubble_threshold })}
+          />
+          <NumberField
+            label={t('settings.pipeline.options.panelThreshold')}
+            value={model.panel_threshold ?? null}
+            min={0}
+            max={1}
+            step={0.05}
+            onChange={(panel_threshold) => onChange({ ...model, panel_threshold })}
+          />
+        </div>
+      )
     case 'koharu-layout-rfdetr-seg-2xl':
       return (
         <div className='grid grid-cols-3 gap-2'>
@@ -164,8 +201,10 @@ function ModelOptions({
       )
     case 'paddleocr-vl-1.6':
     case 'manga-ocr':
+    case 'manga-ocr-ar':
     case 'baberu-ocr':
     case 'hayai-ocr':
+    case 'hayai-ocr-v2.7':
     case 'pp-ocrv6-manga':
     case 'lama':
     case 'aot-inpainting':

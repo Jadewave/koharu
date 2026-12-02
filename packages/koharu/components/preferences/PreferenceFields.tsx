@@ -79,11 +79,18 @@ export function TextField({
   label,
   value,
   type = 'text',
+  placeholder,
+  list,
+  disabled,
   onChange,
 }: {
   label: string
   value: string
   type?: 'text' | 'url'
+  placeholder?: string
+  /** The id of a `<datalist>` of suggestions. */
+  list?: string
+  disabled?: boolean
   onChange: (value: string) => void
 }) {
   return (
@@ -92,6 +99,9 @@ export function TextField({
       <Input
         type={type}
         value={value}
+        list={list}
+        disabled={disabled}
+        placeholder={placeholder}
         className='h-8 text-[12px] text-foreground'
         onChange={(event) => onChange(event.currentTarget.value)}
       />
@@ -119,6 +129,8 @@ export function NumberField({
   min,
   max,
   step,
+  placeholder,
+  disabled,
   onChange,
 }: {
   label: string
@@ -126,6 +138,9 @@ export function NumberField({
   min?: number
   max?: number
   step?: number
+  /** What an empty field stands for; "Default" unless said. */
+  placeholder?: string
+  disabled?: boolean
   onChange: (value: number | null) => void
 }) {
   const { t } = useTranslation()
@@ -140,7 +155,8 @@ export function NumberField({
         min={min}
         max={max}
         step={step}
-        placeholder={t('model.default')}
+        disabled={disabled}
+        placeholder={placeholder ?? t('model.default')}
         className='h-8 text-[12px] text-foreground'
         onChange={(event) => onChange(parseBounded(event.currentTarget.value, min, max))}
       />

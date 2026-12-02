@@ -1,18 +1,21 @@
 'use client'
 
 import { ChevronDown } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ModelPicker } from '@/components/controls/ModelPicker'
 import { GenerationPreferences } from '@/components/preferences/GenerationPreferences'
 import {
+  NumberField,
   PreferencePage,
   PreferenceRow,
   PreferenceSection,
+  TextField,
 } from '@/components/preferences/PreferenceFields'
 import { modelKey, orderedLanguageChoices, providerName } from '@/lib/translation'
 import type {
+  AnalysisSettings,
   LanguageChoice,
   Model,
   ProviderPreference,
@@ -27,6 +30,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@koharu/ui/components/select'
+import { Switch } from '@koharu/ui/components/switch'
 import { Textarea } from '@koharu/ui/components/textarea'
 
 export function TranslationPreferences({
@@ -115,6 +119,52 @@ export function TranslationPreferences({
         onChange={(generation) => onChange({ ...value, generation })}
       />
 
+      <PreferenceSection
+        title={t('settings.translation.requests')}
+        description={t('settings.translation.requestsDescription')}
+      >
+        <PreferenceRow
+          title={t('settings.translation.imagesPerRequest')}
+          description={t('settings.translation.imagesPerRequestDescription')}
+        >
+          <NumberField
+            label={t('settings.translation.imagesPerRequest')}
+            value={value.images_per_request ?? 1}
+            min={1}
+            max={32}
+            step={1}
+            placeholder='1'
+            onChange={(images) =>
+              onChange({ ...value, images_per_request: Math.round(images ?? 1) })
+            }
+          />
+        </PreferenceRow>
+        <PreferenceRow
+          title={t('settings.translation.maxLinesPerRequest')}
+          description={t('settings.translation.maxLinesPerRequestDescription')}
+        >
+          <NumberField
+            label={t('settings.translation.maxLinesPerRequest')}
+            value={value.max_lines_per_request ?? null}
+            min={1}
+            step={1}
+            placeholder={t('settings.translation.noLimit')}
+            onChange={(lines) =>
+              onChange({
+                ...value,
+                max_lines_per_request: lines === null ? null : Math.round(lines),
+              })
+            }
+          />
+        </PreferenceRow>
+      </PreferenceSection>
+
+      <AnalysisPreferences
+        value={value.analysis ?? {}}
+        modelChoices={modelChoices}
+        onChange={(analysis) => onChange({ ...value, analysis })}
+      />
+
       <PreferenceSection title={t('settings.translation.output')}>
         <PreferenceRow
           title={t('model.targetLanguage')}
@@ -183,5 +233,102 @@ function ModelLabel({
         {quantization && <span className='text-muted-foreground'> · {quantization}</span>}
       </span>
     </span>
+  )
+}
+
+/** Reading the pages with a vision model before they are translated. */
+function AnalysisPreferences({
+  value,
+  modelChoices,
+  onChange,
+}: {
+  value: AnalysisSettings
+  modelChoices: Model[]
+  onChange: (value: AnalysisSettings) => void
+}) {
+  const { t } = useTranslation()
+  const suggestions = useId()
+  const enabled = value.enabled ?? true
+  // The models the OpenAI-compatible server lists are what it can read pages with, if they see
+  // pictures; any other name can still be typed.
+  const names = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          modelChoices
+            .filter((choice) => choice.provider === 'openai-compatible' && choice.model)
+            .map((choice) => choice.model as string),
+        ),
+      ),
+    [modelChoices],
+  )
+  const blankToNull = (text: string) => (text.trim() === '' ? null : text)
+  return (
+    <PreferenceSection
+      title={t('settings.translation.analysis')}
+      description={t('settings.translation.analysisDescription')}
+    >
+      <PreferenceRow
+        title={t('settings.translation.analysisEnabled')}
+        description={t('settings.translation.analysisEnabledDescription')}
+      >
+        <div className='flex h-8 items-center justify-end'>
+          <Switch
+            aria-label={t('settings.translation.analysisEnabled')}
+            checked={enabled}
+            onCheckedChange={(checked) => onChange({ ...value, enabled: checked })}
+          />
+        </div>
+      </PreferenceRow>
+      <PreferenceRow
+        title={t('settings.translation.analysisModel')}
+        description={t('settings.translation.analysisModelDescription')}
+        align='start'
+      >
+        <div className='grid gap-2'>
+          <TextField
+            label={t('settings.translation.analysisModel')}
+            value={value.model ?? ''}
+            list={suggestions}
+            disabled={!enabled}
+            placeholder={t('settings.translation.analysisModelPlaceholder')}
+            onChange={(model) => onChange({ ...value, model: blankToNull(model) })}
+          />
+          <TextField
+            label={t('settings.translation.analysisFallbackModel')}
+            value={value.fallback_model ?? ''}
+            list={suggestions}
+            disabled={!enabled}
+            placeholder={t('settings.translation.analysisFallbackPlaceholder')}
+            onChange={(model) => onChange({ ...value, fallback_model: blankToNull(model) })}
+          />
+          <datalist id={suggestions}>
+            {names.map((name) => (
+              <option key={name} value={name} />
+            ))}
+          </datalist>
+        </div>
+      </PreferenceRow>
+      <PreferenceRow
+        title={t('settings.translation.analysisImagesPerRequest')}
+        description={t('settings.translation.analysisImagesPerRequestDescription')}
+      >
+        <NumberField
+          label={t('settings.translation.analysisImagesPerRequest')}
+          value={value.images_per_request ?? null}
+          min={1}
+          max={64}
+          step={1}
+          disabled={!enabled}
+          placeholder={t('settings.translation.analysisImagesDefault')}
+          onChange={(images) =>
+            onChange({
+              ...value,
+              images_per_request: images === null ? null : Math.round(images),
+            })
+          }
+        />
+      </PreferenceRow>
+    </PreferenceSection>
   )
 }

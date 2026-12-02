@@ -24,19 +24,24 @@
 //! Once every page is read, the pairs of words of every direction are settled by the number of
 //! lines that used them (see `settle`), without another model.
 
-use std::{collections::HashSet, fmt::Write as _, sync::Arc};
+use std::{
+    collections::HashSet,
+    fmt::Write as _,
+    sync::{Arc, RwLock},
+};
 
 use anyhow::{Context, anyhow, ensure};
 use image::DynamicImage;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use specta::Type;
 
 mod settle;
 
 use crate::{
     Error, GenerationConfig, Language, Translator,
     backend::{ExpectedPair, GlossaryEntry, encode_image_lossless, shrink_to},
-    remote,
+    remote, script_guard,
 };
 
 /// The configuration section: `[analysis]`.
@@ -147,6 +152,87 @@ impl Default for AnalysisConfig {
     }
 }
 
+/// What the user chose of the analysis, over what `[analysis]` of the configuration file says: the
+/// vision model that reads the pages, how many page images one request carries, and whether the
+/// pages are read at all. A field the user left unset is the file's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default)]
+pub struct AnalysisSettings {
+    /// Reads the pages with a vision model before they are translated. Unset: `[analysis]`'s
+    /// `enabled`, which is on.
+    pub enabled: Option<bool>,
+    /// The vision model that reads the pages, as the OpenAI-compatible server names it. Unset:
+    /// the models of `[analysis]`.
+    pub model: Option<String>,
+    /// The model that reads the windows the first one cannot. Unset: none, when `model` is set.
+    pub fallback_model: Option<String>,
+    /// How many page images one request carries, the pages repeated from the window before it
+    /// included. Unset: `[analysis]`'s `batch_pages`.
+    pub images_per_request: Option<usize>,
+}
+
+impl AnalysisSettings {
+    /// The model names the user gave, in the order they are tried.
+    fn models(&self) -> Vec<String> {
+        [self.model.as_deref(), self.fallback_model.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Whether the user named a model themselves.
+    fn names_a_model(&self) -> bool {
+        !self.models().is_empty()
+    }
+}
+
+/// The user's choices, which every reading of the configuration applies.
+static SETTINGS: RwLock<AnalysisSettings> = RwLock::new(AnalysisSettings {
+    enabled: None,
+    model: None,
+    fallback_model: None,
+    images_per_request: None,
+});
+
+/// Sets what the user chose of the analysis, for the runs that follow.
+pub fn set_analysis_settings(settings: AnalysisSettings) {
+    *SETTINGS.write().unwrap_or_else(|error| error.into_inner()) = settings;
+}
+
+fn analysis_settings() -> AnalysisSettings {
+    SETTINGS
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+impl AnalysisConfig {
+    /// This configuration with the user's `settings` over it.
+    fn with_settings(mut self, settings: &AnalysisSettings) -> Self {
+        if let Some(enabled) = settings.enabled {
+            self.enabled = enabled;
+        }
+        let models = settings.models();
+        if !models.is_empty() {
+            self.models = models
+                .into_iter()
+                .map(|model| AnalysisModel {
+                    model,
+                    vision: true,
+                    reasoning: None,
+                })
+                .collect();
+        }
+        if let Some(images) = settings.images_per_request {
+            self.batch_pages = images.max(1);
+        }
+        self
+    }
+}
+
 /// One page to read: its picture (with the boxes and numbers of the OCR lines drawn on it,
 /// scaled down and encoded once, as a lossless WebP data URL) and the OCR lines, in the order
 /// of the numbers.
@@ -172,7 +258,7 @@ impl AnalysisPage {
 pub(crate) fn analysis_config() -> anyhow::Result<AnalysisConfig> {
     let config = koharu_config::load::<AnalysisConfig>(CONFIG_SECTION)?;
     let config = config.read()?.clone();
-    Ok(config)
+    Ok(config.with_settings(&analysis_settings()))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -370,6 +456,45 @@ struct PageOutput {
     /// What happens on the page, for whoever reads only the summaries of the story.
     #[serde(deserialize_with = "lenient_string")]
     summary: String,
+}
+
+impl PageOutput {
+    /// Makes what the model wrote fit a target language that does not use Han, kana or hangul.
+    ///
+    /// A model that reads a Japanese page copies what it sees into the words it picks for "I"
+    /// and "you" (`yuu君`, `rioちゃん`), into its drafts and into the renderings of its terms.
+    /// The translation is held to those words, so they would reach the text of the balloons,
+    /// and a balloon with kana in it is laid out as vertical Japanese. The honorifics after a
+    /// Latin name become `-kun`, `-chan`, ...; a word of address that still holds such a
+    /// character is dropped (the translation then chooses the words) and so is a term whose
+    /// rendering does. What the model quoted from the page (`text`, `cues`) is not touched.
+    /// Returns how many fields were rewritten.
+    fn scrub_foreign_script(&mut self) -> usize {
+        fn rewrite(field: &mut String, fixed: impl FnOnce(&str) -> String) -> usize {
+            if !script_guard::has_cjk(field) {
+                return 0;
+            }
+            let fixed = fixed(field.as_str());
+            *field = fixed;
+            1
+        }
+        let mut changed = 0;
+        for line in &mut self.lines {
+            changed += rewrite(&mut line.self_word, script_guard::address_word);
+            changed += rewrite(&mut line.you, script_guard::address_word);
+            changed += rewrite(&mut line.draft, script_guard::latinize_honorifics);
+        }
+        for character in &mut self.characters {
+            for relationship in &mut character.relationships {
+                changed += rewrite(&mut relationship.self_word, script_guard::address_word);
+                changed += rewrite(&mut relationship.you, script_guard::address_word);
+            }
+        }
+        for term in &mut self.terms {
+            changed += rewrite(&mut term.target, script_guard::address_word);
+        }
+        changed
+    }
 }
 
 /// What the model answers for a window: what it learned about the people and the terms of all
@@ -1602,6 +1727,10 @@ impl Translator {
         if !config.enabled || config.models.is_empty() {
             return false;
         }
+        // A user who named the model has chosen the server it runs on, which may be this machine's.
+        if analysis_settings().names_a_model() {
+            return true;
+        }
         let Ok(providers) = self.providers.read() else {
             return false;
         };
@@ -1724,8 +1853,19 @@ impl Translator {
                     .and_then(|text| parse_batch(&text, &expected));
                 match attempt {
                     Ok(outputs) => {
-                        for (number, output) in outputs {
+                        for (number, mut output) in outputs {
                             let index = number - 1;
+                            if !language.uses_cjk() {
+                                let scrubbed = output.scrub_foreign_script();
+                                if scrubbed > 0 {
+                                    tracing::warn!(
+                                        page = number,
+                                        model = %entry.model,
+                                        scrubbed,
+                                        "the analysis wrote Han, kana or hangul into the words of address, the drafts or the terms; they were rewritten for the target language"
+                                    );
+                                }
+                            }
                             bible.merge_output(&output);
                             let analysis = PageAnalysis::new(&output, &pages[index].segments, &bible);
                             tracing::info!(
@@ -2024,6 +2164,38 @@ mod tests {
         assert!(text.starts_with("The work has 1 pages. No picture is attached"));
         assert!(!text.contains("picture 1"));
         assert!(text.contains("Answer for page 1:"));
+    }
+
+    #[test]
+    fn the_users_settings_go_over_the_configuration_file() {
+        let file = AnalysisConfig::default();
+        // Nothing set: the file as it is.
+        let same = file.clone().with_settings(&AnalysisSettings::default());
+        assert_eq!(same.enabled, file.enabled);
+        assert_eq!(same.batch_pages, file.batch_pages);
+        assert_eq!(same.models.len(), file.models.len());
+
+        let settings = AnalysisSettings {
+            enabled: Some(false),
+            model: Some(" my-vision-model ".to_owned()),
+            fallback_model: Some("my-second-model".to_owned()),
+            images_per_request: Some(4),
+        };
+        let chosen = file.clone().with_settings(&settings);
+        assert!(!chosen.enabled);
+        assert_eq!(chosen.batch_pages, 4);
+        let names: Vec<_> = chosen.models.iter().map(|model| model.model.as_str()).collect();
+        assert_eq!(names, ["my-vision-model", "my-second-model"]);
+        assert!(chosen.models.iter().all(|model| model.vision));
+
+        // A blank model is no model, and a batch of none is a batch of one.
+        let blank = file.with_settings(&AnalysisSettings {
+            model: Some("  ".to_owned()),
+            images_per_request: Some(0),
+            ..AnalysisSettings::default()
+        });
+        assert!(!blank.models.is_empty());
+        assert_eq!(blank.batch_pages, 1);
     }
 
     #[test]
@@ -2407,5 +2579,37 @@ mod tests {
         assert!(
             crate::polish::polish_request(&analysis, &sources(&["x"]), Language::Vietnamese, None, "", None).is_none()
         );
+    }
+
+    #[test]
+    fn japanese_honorifics_in_the_words_of_the_model_are_written_for_the_target_language() {
+        let answer = r#"{
+            "characters": [{"name": "Sasaki", "relationships": [{"with": "Rio", "self": "tôi", "you": "rioさん"}]}],
+            "terms": [
+                {"kind": "name", "source": "りお", "target": "Rioちゃん"},
+                {"kind": "term", "source": "客", "target": "客"}
+            ],
+            "lines": [
+                {"id": 0, "kind": "speech", "text": "りおちゃん", "speaker": "Customer", "listener": "Rio",
+                 "self": "tôi", "you": "riocちゃん", "cues": "ちゃん", "draft": "Rioちゃん, đừng mà"},
+                {"id": 1, "kind": "speech", "text": "お前", "speaker": "Customer", "listener": "Rio",
+                 "self": "お前", "you": "yuu君"}
+            ]
+        }"#;
+        let mut output = parse_page(answer, 2).unwrap();
+        // you + draft, self + you, the relationship, the two terms.
+        assert_eq!(output.scrub_foreign_script(), 7);
+        assert_eq!(output.lines[0].you, "rioc-chan");
+        assert_eq!(output.lines[0].draft, "Rio-chan, đừng mà");
+        assert_eq!(output.lines[0].self_word, "tôi");
+        assert_eq!(output.lines[1].self_word, "", "a Japanese pronoun is no word of Vietnamese");
+        assert_eq!(output.lines[1].you, "yuu-kun");
+        assert_eq!(output.characters[0].relationships[0].you, "rio-san");
+        assert_eq!(output.terms[0].target, "Rio-chan");
+        assert_eq!(output.terms[1].target, "", "a term rendered in kanji is dropped");
+        // What the model quoted from the page stays as it was read.
+        assert_eq!(output.lines[0].text, "りおちゃん");
+        assert_eq!(output.lines[0].cues, "ちゃん");
+        assert_eq!(output.scrub_foreign_script(), 0, "nothing is left to rewrite");
     }
 }

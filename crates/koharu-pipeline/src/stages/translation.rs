@@ -21,13 +21,12 @@ use super::{StageInput, StageProcessor, finish, generation};
 
 const PRODUCER: &str = "dev.koharu.pipeline.translation";
 
-/// With a local vision model, up to this many consecutive pages can be translated in one
-/// request. It is 1: a page at a time. Three pages took an hour and a half on a CPU and
-/// translated worse; the pronouns the model chooses are kept page to page by the glossary
-/// instead (see `address::PairBook` in the translator, which locks a pair once the
-/// translations have confirmed it).
-const CLUSTER_PAGES: usize = 1;
-/// A request never carries more segments than this, which keeps its output within the limit.
+/// How many lines the pages of a request to the local model may add up to when the user set no
+/// ceiling, which keeps its output within the limit. The local model translates a page at a time
+/// unless the user asks for more (three pages took an hour and a half on a CPU and translated
+/// worse; the pronouns the model chooses are kept page to page by the glossary instead, see
+/// `address::PairBook` in the translator, which locks a pair once the translations have
+/// confirmed it).
 const CLUSTER_MAX_SEGMENTS: usize = 40;
 
 pub(super) struct Processor {
@@ -44,6 +43,8 @@ pub(super) struct Processor {
 
 impl Processor {
     pub(super) fn new(config: TranslationConfig, translator: Translator) -> Self {
+        // What the user chose of the analysis applies to every run of this configuration.
+        koharu_translator::set_analysis_settings(config.analysis.clone());
         Self {
             config,
             translator,
@@ -223,7 +224,9 @@ impl StageProcessor for Processor {
             edit.observe::<SourceText>(*entity)?;
             edit.observe::<Translation>(*entity)?;
         }
-        for (entity, source) in current.targets {
+        let layers = current.layers;
+        let mut worded = Vec::new();
+        for (index, (entity, source)) in current.targets.into_iter().enumerate() {
             if input
                 .scene
                 .component::<Translation>(entity)?
@@ -236,6 +239,10 @@ impl StageProcessor for Processor {
                 None => silent_text(&source)
                     .unwrap_or_else(|| clean_translation(&source, &source)),
             };
+            worded.push(super::place::Worded {
+                layer: layers[index],
+                words: text.clone(),
+            });
             edit.set(
                 entity,
                 &Translation {
@@ -243,6 +250,11 @@ impl StageProcessor for Processor {
                     language: Some(language.clone()),
                 },
             )?;
+        }
+        // Where the translations lie is a refinement of them: a page whose placement fails keeps
+        // its translations, which the renderer then fits as it always did.
+        if let Err(error) = super::place::place(&input, &mut edit, &worded, &language, &generated).await {
+            tracing::warn!("couldn't place the page's translations: {error:#}");
         }
         finish(edit)
     }
@@ -259,6 +271,20 @@ impl Processor {
         current: &PageTexts,
     ) -> Result<(&'static str, BTreeMap<EntityId, String>)> {
         let local = self.config.model.provider == Provider::Local;
+        // The providers whose requests take the pictures of several pages, as one scene; the others
+        // translate a page at a time.
+        let several = matches!(
+            self.config.model.provider,
+            Provider::Local | Provider::OpenAiCompatible
+        );
+        let image_budget = match several {
+            true => self.config.images_per_request.max(1) as usize,
+            false => 1,
+        };
+        // The ceiling the user set on the lines of a request; the local model has one of its own
+        // for the pages it takes together.
+        let line_cap = self.config.max_lines_per_request.map(|cap| cap.max(1) as usize);
+        let cluster_cap = line_cap.or(local.then_some(CLUSTER_MAX_SEGMENTS));
         let mut pages = vec![current.clone()];
         let mut images: Vec<Arc<DynamicImage>> = Vec::new();
         // A page the vision models read is translated from text alone: their notes say who
@@ -321,7 +347,7 @@ impl Processor {
         }
         let with_images = !images.is_empty();
         if with_images
-            && local
+            && several
             && input.entities.is_none()
             && input.region.is_none()
             && let Some(order) = input.pages.as_deref()
@@ -329,7 +355,7 @@ impl Processor {
         {
             let mut total = current.translatable().len();
             for &page in &order[position + 1..] {
-                if pages.len() >= CLUSTER_PAGES || total >= CLUSTER_MAX_SEGMENTS {
+                if pages.len() >= image_budget || cluster_cap.is_some_and(|cap| total >= cap) {
                     break;
                 }
                 let texts = page_texts(input, page, |entity| {
@@ -339,7 +365,7 @@ impl Processor {
                 if count == 0 {
                     continue;
                 }
-                if total + count > CLUSTER_MAX_SEGMENTS {
+                if cluster_cap.is_some_and(|cap| total + count > cap) {
                     break;
                 }
                 let Some(image) = input.images.get(&input.scene, page, "source").await? else {
@@ -351,20 +377,13 @@ impl Processor {
             }
         }
 
-        // Segments are numbered across the pages, and the outlines drawn on the images carry
-        // the same numbers as the ids in the request.
+        // Every line to translate, in order: the page it is on and which of that page's texts it is.
+        let mut lines: Vec<(usize, usize)> = Vec::new();
         let mut segments = Vec::new();
-        let mut segment_pages = Vec::new();
-        let mut marked = Vec::new();
         for (index, texts) in pages.iter().enumerate() {
-            let translatable = texts.translatable();
-            if with_images {
-                let boxes: Vec<_> = translatable.iter().map(|&target| texts.boxes[target]).collect();
-                marked.push(Arc::new(mark_segments(&images[index], &boxes, segments.len())));
-            }
-            for &target in &translatable {
+            for &target in &texts.translatable() {
                 segments.push(texts.targets[target].1.clone());
-                segment_pages.push(index);
+                lines.push((index, target));
             }
         }
         if let Some(analysis) = analysis.as_ref().filter(|_| notes.is_some()) {
@@ -374,50 +393,112 @@ impl Processor {
             }
         }
         let expected = segments.len();
-        tracing::info!(
-            pages = pages.len(),
-            segments = expected,
-            images = marked.len(),
-            analysed = notes.is_some(),
-            "translating pages together"
-        );
-        let mut request = TranslationRequest::new(segments, self.config.target_language);
+        let pairs = analysis
+            .as_ref()
+            .filter(|_| notes.is_some())
+            .map(|analysis| analysis.expected_pairs(&read));
+        let drafts = analysis
+            .as_ref()
+            .filter(|_| notes.is_some())
+            .map(|analysis| analysis.drafts(&read));
         if let Some(notes) = notes.as_deref() {
             tracing::debug!(%notes, "notes the translation model reads with the page");
-        }
-        // The notes say which words every line uses for "I" and "you": the translation is held
-        // to them, and a local model writes who speaks to whom so that it can be.
-        if let Some(analysis) = analysis.as_ref().filter(|_| notes.is_some()) {
-            // The rough translation of the vision model fixed the words of address; the model
-            // that writes the final translation improves on it and keeps those words.
-            request = request
-                .with_pairs(analysis.expected_pairs(&read))
-                .with_drafts(analysis.drafts(&read));
-            if local {
-                request = request.with_speakers();
-            }
         }
         let instructions = [self.config.instructions.as_deref(), notes.as_deref()]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
             .join("\n\n");
-        if !instructions.is_empty() {
-            request = request.with_instructions(instructions);
+
+        // A request carries at most the user's ceiling of lines: a page with more is translated in
+        // several requests, each with its own numbered outlines on the picture.
+        let ranges = split_lines(expected, line_cap);
+        tracing::info!(
+            pages = pages.len(),
+            segments = expected,
+            requests = ranges.len(),
+            images = images.len(),
+            analysed = notes.is_some(),
+            "translating pages together"
+        );
+        let mut provider = None;
+        let mut translated = Vec::with_capacity(expected);
+        for range in ranges {
+            let chunk = &lines[range.clone()];
+            // The pages of this request, in order, and the page of each of its lines.
+            let mut chunk_pages: Vec<usize> = Vec::new();
+            for &(page, _) in chunk {
+                if !chunk_pages.contains(&page) {
+                    chunk_pages.push(page);
+                }
+            }
+            let segment_pages: Vec<usize> = chunk
+                .iter()
+                .map(|&(page, _)| {
+                    chunk_pages
+                        .iter()
+                        .position(|candidate| *candidate == page)
+                        .unwrap_or_default()
+                })
+                .collect();
+            // Segments are numbered across the pages of the request, and the outlines drawn on the
+            // images carry the same numbers as the ids in it.
+            let mut marked = Vec::new();
+            if with_images {
+                let mut first = 0;
+                for &page in &chunk_pages {
+                    let boxes: Vec<_> = chunk
+                        .iter()
+                        .filter(|(candidate, _)| *candidate == page)
+                        .map(|&(page, target)| pages[page].boxes[target])
+                        .collect();
+                    marked.push(Arc::new(mark_segments(&images[page], &boxes, first)));
+                    first += boxes.len();
+                }
+            }
+            let mut request = TranslationRequest::new(
+                segments[range.clone()].iter().cloned(),
+                self.config.target_language,
+            );
+            // The notes say which words every line uses for "I" and "you": the translation is
+            // held to them, and a local model writes who speaks to whom so that it can be. The
+            // rough translation of the vision model fixed the words of address; the model that
+            // writes the final translation improves on it and keeps those words.
+            if let (Some(pairs), Some(drafts)) = (pairs.as_ref(), drafts.as_ref()) {
+                request = request
+                    .with_pairs(pairs[range.clone()].to_vec())
+                    .with_drafts(drafts[range.clone()].to_vec());
+                if local {
+                    request = request.with_speakers();
+                }
+            }
+            if !instructions.is_empty() {
+                request = request.with_instructions(instructions.clone());
+            }
+            if with_images {
+                request = if local || marked.len() > 1 {
+                    request.with_pages(marked, segment_pages)
+                } else if let Some(image) = marked.into_iter().next() {
+                    request.with_image(image)
+                } else {
+                    request
+                };
+            }
+            let (used, mut answer) = self
+                .translator
+                .translate(&self.config.model, self.config.generation, request)
+                .await?;
+            if answer.len() != range.len() {
+                bail!(
+                    "translator returned {} translations for {} segments",
+                    answer.len(),
+                    range.len()
+                );
+            }
+            provider = Some(used);
+            translated.append(&mut answer);
         }
-        if with_images {
-            request = if local {
-                request.with_pages(marked, segment_pages)
-            } else if let Some(image) = marked.into_iter().next() {
-                request.with_image(image)
-            } else {
-                request
-            };
-        }
-        let (provider, translated) = self
-            .translator
-            .translate(&self.config.model, self.config.generation, request)
-            .await?;
+        let provider = provider.unwrap_or_else(|| self.config.model.provider.into());
         if translated.len() != expected {
             bail!(
                 "translator returned {} translations for {expected} segments",
@@ -450,11 +531,28 @@ impl Processor {
     }
 }
 
+/// The ranges of `total` lines a request carries each: all of them without a ceiling, else as few
+/// requests as the ceiling allows with the lines shared evenly among them, so that no request is
+/// left with a line or two.
+fn split_lines(total: usize, cap: Option<usize>) -> Vec<std::ops::Range<usize>> {
+    let Some(cap) = cap.map(|cap| cap.max(1)).filter(|cap| total > *cap) else {
+        return vec![0..total];
+    };
+    let requests = total.div_ceil(cap);
+    let share = total.div_ceil(requests);
+    (0..requests)
+        .map(|index| (index * share)..((index + 1) * share).min(total))
+        .filter(|range| !range.is_empty())
+        .collect()
+}
+
 /// The text layers of a page: their content, source text, and where each lies on the page.
 #[derive(Clone)]
 struct PageTexts {
     targets: Vec<(EntityId, String)>,
     boxes: Vec<Option<[f64; 4]>>,
+    /// The text layer showing each target's content.
+    layers: Vec<EntityId>,
 }
 
 impl PageTexts {
@@ -475,6 +573,7 @@ fn page_texts(
     let mut texts = PageTexts {
         targets: Vec::new(),
         boxes: Vec::new(),
+        layers: Vec::new(),
     };
     if let Some(group) = input.scene.page(page)?.text_group()? {
         for layer in group.text_layers()? {
@@ -488,6 +587,7 @@ fn page_texts(
             if !source.text.value.trim().is_empty() {
                 texts.targets.push((content.id(), source.text.value));
                 texts.boxes.push(layer.frame()?.as_ref().and_then(bounds));
+                texts.layers.push(layer.id());
             }
         }
     }
@@ -721,6 +821,31 @@ mod tests {
     use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 
     use super::{bounds, clean_translation, mark_segments, silent_text};
+
+    #[test]
+    fn lines_split_evenly_under_the_users_ceiling() {
+        use super::split_lines;
+        // No ceiling, or one the lines stay under: one request.
+        assert_eq!(split_lines(0, None), [0..0]);
+        assert_eq!(split_lines(25, None), [0..25]);
+        assert_eq!(split_lines(25, Some(25)), [0..25]);
+        assert_eq!(split_lines(25, Some(100)), [0..25]);
+        // Over it: as few requests as it allows, shared evenly, not forty and a line.
+        assert_eq!(split_lines(41, Some(40)), [0..21, 21..41]);
+        assert_eq!(split_lines(25, Some(10)), [0..9, 9..18, 18..25]);
+        // A ceiling of nothing is a ceiling of one.
+        assert_eq!(split_lines(3, Some(0)), [0..1, 1..2, 2..3]);
+        // Every line is in exactly one request, in order, whatever the ceiling.
+        for total in 1..60 {
+            for cap in 1..20 {
+                let ranges = split_lines(total, Some(cap));
+                assert!(ranges.iter().all(|range| range.len() <= cap), "{total} {cap}");
+                assert_eq!(ranges.first().map(|range| range.start), Some(0));
+                assert_eq!(ranges.last().map(|range| range.end), Some(total));
+                assert!(ranges.windows(2).all(|pair| pair[0].end == pair[1].start));
+            }
+        }
+    }
 
     #[test]
     fn segments_are_outlined_and_tagged_on_a_copy_of_the_page() {

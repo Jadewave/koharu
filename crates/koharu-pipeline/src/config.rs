@@ -3,7 +3,9 @@ use koharu_translator::{GenerationConfig, Language};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use specta::Type;
 
-use crate::stages::{Flux2KleinConfig, KoharuLayoutRFDetrSeg2XLConfig, RoremMixedConfig};
+use crate::stages::{
+    Flux2KleinConfig, KoharuLayoutHighresConfig, KoharuLayoutRFDetrSeg2XLConfig, RoremMixedConfig,
+};
 
 #[derive(Clone, Debug, PartialEq, Type)]
 pub struct PipelineConfig {
@@ -31,7 +33,7 @@ impl Default for PipelineFile {
     fn default() -> Self {
         Self {
             detection: ModelSelection {
-                model: "koharu-layout-rfdetr-seg-2xl".to_owned(),
+                model: "koharu-layout-highres".to_owned(),
             },
             ocr: ModelSelection {
                 model: "paddleocr-vl-1.6".to_owned(),
@@ -57,13 +59,16 @@ impl Serialize for PipelineConfig {
         S: Serializer,
     {
         let detection = match &self.detection {
+            DetectionModel::KoharuLayoutHighres(_) => "koharu-layout-highres",
             DetectionModel::KoharuLayoutRFDetrSeg2XL(_) => "koharu-layout-rfdetr-seg-2xl",
         };
         let ocr = match &self.ocr {
             OcrModel::PaddleOcrVl1_6 => "paddleocr-vl-1.6",
             OcrModel::MangaOcr => "manga-ocr",
+            OcrModel::MangaOcrAr => "manga-ocr-ar",
             OcrModel::BaberuOcr => "baberu-ocr",
             OcrModel::HayaiOcr => "hayai-ocr",
+            OcrModel::HayaiOcrV27 => "hayai-ocr-v2.7",
             OcrModel::PpOcrV6Manga => "pp-ocrv6-manga",
         };
         let inpainting = match &self.inpainting {
@@ -73,10 +78,18 @@ impl Serialize for PipelineConfig {
             InpaintingModel::RoremMixed(_) => "rorem-mixed",
         };
         let mut processor = self.processor.clone();
-        let DetectionModel::KoharuLayoutRFDetrSeg2XL(config) = &self.detection;
-        processor
-            .koharu_layout_rfdetr_seg_2xl
-            .get_or_insert_with(|| config.clone());
+        match &self.detection {
+            DetectionModel::KoharuLayoutHighres(config) => {
+                processor
+                    .koharu_layout_highres
+                    .get_or_insert_with(|| config.clone());
+            }
+            DetectionModel::KoharuLayoutRFDetrSeg2XL(config) => {
+                processor
+                    .koharu_layout_rfdetr_seg_2xl
+                    .get_or_insert_with(|| config.clone());
+            }
+        }
         match &self.inpainting {
             InpaintingModel::Flux2Klein(config) => {
                 processor.flux2_klein.get_or_insert_with(|| config.clone());
@@ -110,6 +123,12 @@ impl<'de> Deserialize<'de> for PipelineConfig {
     {
         let file = PipelineFile::deserialize(deserializer)?;
         let detection = match file.detection.model.as_str() {
+            "koharu-layout-highres" => DetectionModel::KoharuLayoutHighres(
+                file.processor
+                    .koharu_layout_highres
+                    .clone()
+                    .unwrap_or_default(),
+            ),
             "koharu-layout-rfdetr-seg-2xl" => DetectionModel::KoharuLayoutRFDetrSeg2XL(
                 file.processor
                     .koharu_layout_rfdetr_seg_2xl
@@ -125,8 +144,10 @@ impl<'de> Deserialize<'de> for PipelineConfig {
         let ocr = match file.ocr.model.as_str() {
             "paddleocr-vl-1.6" => OcrModel::PaddleOcrVl1_6,
             "manga-ocr" => OcrModel::MangaOcr,
+            "manga-ocr-ar" => OcrModel::MangaOcrAr,
             "baberu-ocr" => OcrModel::BaberuOcr,
             "hayai-ocr" => OcrModel::HayaiOcr,
+            "hayai-ocr-v2.7" => OcrModel::HayaiOcrV27,
             "pp-ocrv6-manga" => OcrModel::PpOcrV6Manga,
             model => {
                 return Err(serde::de::Error::custom(format!(
@@ -162,9 +183,7 @@ impl<'de> Deserialize<'de> for PipelineConfig {
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
-            detection: DetectionModel::KoharuLayoutRFDetrSeg2XL(
-                KoharuLayoutRFDetrSeg2XLConfig::default(),
-            ),
+            detection: DetectionModel::KoharuLayoutHighres(KoharuLayoutHighresConfig::default()),
             ocr: OcrModel::PaddleOcrVl1_6,
             translation: TranslationConfig::default(),
             inpainting: InpaintingModel::LaMa {},
@@ -180,6 +199,24 @@ pub struct TranslationConfig {
     #[specta(type = String)]
     pub target_language: Language,
     pub instructions: Option<String>,
+    /// How many page images one translation request carries: consecutive pages translated as one
+    /// scene, each with its picture. One is a page at a time. Providers that cannot take several
+    /// pictures translate a page at a time whatever this says.
+    #[serde(default = "one_image")]
+    pub images_per_request: u32,
+    /// The most lines one translation request carries; a page, or the pages of a request, with
+    /// more lines is translated in several requests. Unset: no ceiling, a request carries every
+    /// line of its pages (the local model, which has a smaller window, keeps its own ceiling).
+    #[serde(default)]
+    pub max_lines_per_request: Option<u32>,
+    /// Reading the pages with a vision model before they are translated: whether, with which
+    /// model, and how many page images one request of it carries.
+    #[serde(default)]
+    pub analysis: koharu_translator::AnalysisSettings,
+}
+
+fn one_image() -> u32 {
+    1
 }
 
 impl Default for TranslationConfig {
@@ -189,6 +226,9 @@ impl Default for TranslationConfig {
             generation: GenerationConfig::default(),
             target_language: Language::English,
             instructions: None,
+            images_per_request: one_image(),
+            max_lines_per_request: None,
+            analysis: koharu_translator::AnalysisSettings::default(),
         }
     }
 }
@@ -200,6 +240,12 @@ impl PipelineConfig {
 
     pub fn detection(&self) -> Result<DetectionModel> {
         match &self.detection {
+            DetectionModel::KoharuLayoutHighres(config) => Ok(DetectionModel::KoharuLayoutHighres(
+                self.processor
+                    .koharu_layout_highres
+                    .clone()
+                    .unwrap_or_else(|| config.clone()),
+            )),
             DetectionModel::KoharuLayoutRFDetrSeg2XL(config) => {
                 Ok(DetectionModel::KoharuLayoutRFDetrSeg2XL(
                     self.processor
@@ -237,8 +283,10 @@ impl PipelineConfig {
             self.ocr,
             OcrModel::PaddleOcrVl1_6
                 | OcrModel::MangaOcr
+                | OcrModel::MangaOcrAr
                 | OcrModel::BaberuOcr
                 | OcrModel::HayaiOcr
+                | OcrModel::HayaiOcrV27
                 | OcrModel::PpOcrV6Manga
         ) {
             bail!("unsupported OCR model")
@@ -250,6 +298,8 @@ impl PipelineConfig {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default)]
 pub struct ProcessorConfig {
+    #[serde(rename = "koharu-layout-highres")]
+    pub koharu_layout_highres: Option<KoharuLayoutHighresConfig>,
     #[serde(rename = "koharu-layout-rfdetr-seg-2xl")]
     pub koharu_layout_rfdetr_seg_2xl: Option<KoharuLayoutRFDetrSeg2XLConfig>,
     #[serde(rename = "flux2-klein")]
@@ -261,6 +311,8 @@ pub struct ProcessorConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(tag = "model")]
 pub enum DetectionModel {
+    #[serde(rename = "koharu-layout-highres")]
+    KoharuLayoutHighres(KoharuLayoutHighresConfig),
     #[serde(rename = "koharu-layout-rfdetr-seg-2xl")]
     KoharuLayoutRFDetrSeg2XL(KoharuLayoutRFDetrSeg2XLConfig),
 }
@@ -272,10 +324,14 @@ pub enum OcrModel {
     PaddleOcrVl1_6,
     #[serde(rename = "manga-ocr")]
     MangaOcr,
+    #[serde(rename = "manga-ocr-ar")]
+    MangaOcrAr,
     #[serde(rename = "baberu-ocr")]
     BaberuOcr,
     #[serde(rename = "hayai-ocr")]
     HayaiOcr,
+    #[serde(rename = "hayai-ocr-v2.7")]
+    HayaiOcrV27,
     #[serde(rename = "pp-ocrv6-manga")]
     PpOcrV6Manga,
 }
@@ -298,12 +354,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_translation_config_written_before_the_request_limits_still_reads() {
+        // A configuration file from before images and lines per request, and the analysis, were
+        // settings.
+        let old = toml::to_string(&TranslationConfig::default()).unwrap();
+        let old: toml::Table = toml::from_str(&old).unwrap();
+        let mut old = old;
+        for key in ["images_per_request", "max_lines_per_request", "analysis"] {
+            old.remove(key);
+        }
+        let config: TranslationConfig = old.try_into().unwrap();
+        assert_eq!(config.images_per_request, 1);
+        assert_eq!(config.max_lines_per_request, None);
+        assert_eq!(config.analysis, koharu_translator::AnalysisSettings::default());
+    }
+
+    #[test]
+    fn request_limits_and_analysis_choices_round_trip() {
+        let config = TranslationConfig {
+            images_per_request: 3,
+            max_lines_per_request: Some(30),
+            analysis: koharu_translator::AnalysisSettings {
+                enabled: Some(false),
+                model: Some("vision".to_owned()),
+                fallback_model: None,
+                images_per_request: Some(6),
+            },
+            ..TranslationConfig::default()
+        };
+        let written = toml::to_string(&config).unwrap();
+        let read: TranslationConfig = toml::from_str(&written).unwrap();
+        assert_eq!(read.images_per_request, 3);
+        assert_eq!(read.max_lines_per_request, Some(30));
+        assert_eq!(read.analysis, config.analysis);
+    }
+
+    #[test]
     fn defaults_select_one_processor_for_each_phase() {
         let config = PipelineConfig::default();
 
         assert!(matches!(
             config.detection,
-            DetectionModel::KoharuLayoutRFDetrSeg2XL(_)
+            DetectionModel::KoharuLayoutHighres(_)
         ));
         assert!(matches!(config.ocr, OcrModel::PaddleOcrVl1_6));
         assert!(matches!(config.inpainting, InpaintingModel::LaMa {}));

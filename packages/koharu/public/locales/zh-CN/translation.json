@@ -383,6 +383,7 @@
       "description": "选择用于处理每个页面的模型和选项。",
       "modelLabel": "{{stage}}模型",
       "options": {
+        "onomatopoeiaThreshold": "拟声词阈值",
         "bubbleThreshold": "气泡阈值",
         "negativePrompt": "负面提示词",
         "panelThreshold": "分镜阈值",

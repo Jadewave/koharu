@@ -265,6 +265,8 @@ export type DeepLConfig = {
 export type DeepSeekConfig = Record<string, never>;
 
 export type DetectionModel = {
+	model: "koharu-layout-highres",
+} & KoharuLayoutHighresConfig | {
 	model: "koharu-layout-rfdetr-seg-2xl",
 } & KoharuLayoutRFDetrSeg2XLConfig;
 
@@ -390,6 +392,13 @@ export type JobId = string;
 
 export type JobState = "running" | "finished" | "failed" | "stopped";
 
+export type KoharuLayoutHighresConfig = {
+	text_threshold?: number | null,
+	onomatopoeia_threshold?: number | null,
+	bubble_threshold?: number | null,
+	panel_threshold?: number | null,
+};
+
 export type KoharuLayoutRFDetrSeg2XLConfig = {
 	text_threshold?: number | null,
 	bubble_threshold?: number | null,
@@ -447,7 +456,7 @@ export type ModelSelection = {
 	reasoning?: boolean,
 };
 
-export type OcrModel = { model: "paddleocr-vl-1.6" } | { model: "manga-ocr" } | { model: "baberu-ocr" } | { model: "hayai-ocr" } | { model: "pp-ocrv6-manga" };
+export type OcrModel = { model: "paddleocr-vl-1.6" } | { model: "manga-ocr" } | { model: "manga-ocr-ar" } | { model: "baberu-ocr" } | { model: "hayai-ocr" } | { model: "hayai-ocr-v2.7" } | { model: "pp-ocrv6-manga" };
 
 export type OpenAiCompatibleConfig = {
 	base_url?: string | null,
@@ -517,6 +526,7 @@ export type Preferences = {
 };
 
 export type ProcessorConfig = {
+	"koharu-layout-highres"?: KoharuLayoutHighresConfig | null,
 	"koharu-layout-rfdetr-seg-2xl"?: KoharuLayoutRFDetrSeg2XLConfig | null,
 	"flux2-klein"?: Flux2KleinConfig | null,
 	"rorem-mixed"?: RoremMixedConfig | null,
@@ -610,11 +620,21 @@ export type Translation = {
 	language: string | null,
 };
 
+export type AnalysisSettings = {
+	enabled?: boolean | null,
+	model?: string | null,
+	fallback_model?: string | null,
+	images_per_request?: number | null,
+};
+
 export type TranslationConfig = {
 	model: ModelSelection,
 	generation: GenerationConfig,
 	target_language: string,
 	instructions: string | null,
+	images_per_request?: number,
+	max_lines_per_request?: number | null,
+	analysis?: AnalysisSettings,
 };
 
 export type TypesettingConfig = {

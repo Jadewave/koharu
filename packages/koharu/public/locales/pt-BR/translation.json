@@ -383,6 +383,7 @@
       "description": "Escolha os modelos e opções usados para processar cada página.",
       "modelLabel": "Modelo de {{stage}}",
       "options": {
+        "onomatopoeiaThreshold": "Limite de onomatopeias",
         "bubbleThreshold": "Limite de balão",
         "negativePrompt": "Prompt negativo",
         "panelThreshold": "Limite de quadro",

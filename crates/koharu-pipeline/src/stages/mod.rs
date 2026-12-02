@@ -1,6 +1,10 @@
+pub(crate) mod clean;
 mod detection;
+mod detection_highres;
 mod inpainting;
 mod ocr;
+mod place;
+mod text_mask;
 mod translation;
 
 use std::{collections::BTreeSet, sync::Arc};
@@ -10,9 +14,10 @@ use async_trait::async_trait;
 use koharu_scene::{Edit, EntityId, Generation, Patch, ProducerId, Snapshot};
 
 pub use detection::KoharuLayoutRFDetrSeg2XLConfig;
+pub use detection_highres::KoharuLayoutHighresConfig;
 pub use inpainting::{Flux2KleinConfig, RoremMixedConfig};
 
-use crate::{Bounds, ImageCache, InpaintingMask, PipelineConfig, Stage};
+use crate::{Bounds, DetectionModel, ImageCache, InpaintingMask, PipelineConfig, Stage};
 
 #[derive(Clone)]
 pub(crate) struct StageInput {
@@ -22,6 +27,8 @@ pub(crate) struct StageInput {
     region: Option<Bounds>,
     images: Arc<ImageCache>,
     inpainting_mask: Option<InpaintingMask>,
+    /// The pages of the run in order, when the stage may look at the pages after its own.
+    pages: Option<Arc<[EntityId]>>,
 }
 
 impl StageInput {
@@ -40,7 +47,14 @@ impl StageInput {
             region,
             images,
             inpainting_mask,
+            pages: None,
         }
+    }
+
+    /// Lists the pages of the run, in order, so that translation can read ahead.
+    pub(crate) fn with_pages(mut self, pages: Arc<[EntityId]>) -> Self {
+        self.pages = Some(pages);
+        self
     }
 
     pub(crate) fn page(&self) -> EntityId {
@@ -70,7 +84,7 @@ trait StageProcessor: Send + Sync {
 }
 
 pub(crate) struct Stages {
-    detection: detection::Processor,
+    detection: Box<dyn StageProcessor>,
     ocr: ocr::Processor,
     translation: translation::Processor,
     inpainting: inpainting::Processor,
@@ -83,7 +97,14 @@ impl Stages {
         device: &koharu_ml::Device,
     ) -> Result<Self> {
         Ok(Self {
-            detection: detection::Processor::new(config.detection()?, device.clone()),
+            detection: match config.detection()? {
+                model @ DetectionModel::KoharuLayoutHighres(_) => {
+                    Box::new(detection_highres::Processor::new(model, device.clone()))
+                }
+                model @ DetectionModel::KoharuLayoutRFDetrSeg2XL(_) => {
+                    Box::new(detection::Processor::new(model, device.clone()))
+                }
+            },
             ocr: ocr::Processor::new(config.ocr.clone(), device.clone()),
             translation: translation::Processor::new(config.translation.clone(), translator),
             inpainting: inpainting::Processor::new(config.inpainting()?, device.clone())?,
@@ -92,7 +113,7 @@ impl Stages {
 
     fn processor(&self, stage: Stage) -> &dyn StageProcessor {
         match stage {
-            Stage::Detection => &self.detection,
+            Stage::Detection => &*self.detection,
             Stage::Ocr => &self.ocr,
             Stage::Translation => &self.translation,
             Stage::Inpainting => &self.inpainting,
@@ -121,6 +142,17 @@ impl Stages {
 
     pub(crate) fn builds_glossary(&self) -> bool {
         self.translation.builds_glossary()
+    }
+
+    /// Lets the vision models read the work before it is translated; see
+    /// `translation::Processor::analyze_work`.
+    pub(crate) async fn analyze_work(
+        &self,
+        project: &str,
+        inputs: Vec<StageInput>,
+        stop: &(impl Fn() -> bool + Send + Sync),
+    ) -> bool {
+        self.translation.analyze_work(project, inputs, stop).await
     }
 
     pub(crate) async fn build_glossary(
@@ -176,7 +208,7 @@ mod tests {
         assert_eq!(
             Stage::ALL.map(|stage| stages.model(stage)),
             [
-                "koharu-layout-rfdetr-seg-2xl",
+                "koharu-layout-highres",
                 "paddleocr-vl-1.6",
                 "local",
                 "lama",
@@ -273,4 +305,49 @@ mod tests {
         let changed_source = base.preview([&changed_source]).unwrap();
         assert!(text_patch.rebase_on(&changed_source).is_err());
     }
+}
+
+/// The role of a text region's own mask: its lettering's glyphs, grown, over the rectangle of the
+/// page they cover, whose corner is in the asset's `x` and `y` attributes.
+pub(super) const BLOCK_MASK: &str = "block-mask";
+
+/// A text region's own mask.
+pub(super) struct BlockMask {
+    pub(super) region: koharu_scene::EntityId,
+    pub(super) rect: clean::Rect,
+    pub(super) mask: image::GrayImage,
+}
+
+/// Every text region's own mask on the page; a region without one, such as one a person drew, has
+/// none.
+pub(super) async fn block_masks(input: &StageInput) -> Result<Vec<BlockMask>> {
+    let mut masks = Vec::new();
+    for entity in input.scene.descendants(input.page)? {
+        let region = entity.id();
+        let Some(asset) = input
+            .scene
+            .asset(region, &koharu_scene::AssetRole::new(BLOCK_MASK)?)?
+        else {
+            continue;
+        };
+        let corner = |key: &str| asset.metadata.attributes.get(key)?.parse::<i32>().ok();
+        let (Some(x), Some(y)) = (corner("x"), corner("y")) else {
+            continue;
+        };
+        let Some(image) = input.images.get(&input.scene, region, BLOCK_MASK).await? else {
+            continue;
+        };
+        let mask = image.to_luma8();
+        masks.push(BlockMask {
+            region,
+            rect: clean::Rect {
+                x,
+                y,
+                width: mask.width(),
+                height: mask.height(),
+            },
+            mask,
+        });
+    }
+    Ok(masks)
 }
