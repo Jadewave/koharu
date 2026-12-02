@@ -72,10 +72,11 @@ const GLOSSARY_CHARACTER_MAX_ENTRIES: usize = 16;
 const GLOSSARY_ADDRESS_MAX_ENTRIES: usize = 24;
 /// Asked of the model when a translation opened with a subject its source line does not have.
 const NO_SUBJECT_NOTE: &str = "Strict retry: each of these lines was translated before with a wrong subject: either one (a pronoun or a name) that the source line does not contain, or 'con' / 'cháu' for a speaker who is not shown to be a child or a younger relative of the listener. Translate them again and start no line with a pronoun or a name unless the source line itself contains that subject or form of address. When the source states the speaker (I, 私, 我, 나), use a neutral 'tôi' (or the pronoun that fits the speaker's age and relationship), never 'con' or 'cháu' unless the line shows a family tie. Keep the speaker and the pronoun pair of every line as decided before.";
-/// Asked of the model when a translation kept Han, kana or hangul that its language does not use.
+/// Asked of the model when a translation kept Han, kana or hangul that its language does not use,
+/// or glued several words together.
 fn foreign_script_note(language: Language) -> String {
     format!(
-        "Strict retry: each of these lines was translated before with Japanese, Chinese or Korean characters (kana, kanji, hangul) left in it, and {language} does not use them. Translate the lines again entirely in {language}: write every name and every honorific in Latin letters (Yuu-kun, Rio-chan, Sasaki-san), turn every other word into {language}, and keep no character of those scripts. Keep the speaker, the pronoun pair and the tone of every line as decided before."
+        "Strict retry: each of these lines was translated before with Japanese, Chinese or Korean characters (kana, kanji, hangul) left in it, and {language} does not use them. Translate the lines again entirely in {language}: write every name and every honorific in Latin letters (Yuu-kun, Rio-chan, Sasaki-san), turn every other word into {language}, and keep no character of those scripts. Write every word on its own, with a space between words, and join no word of another language to it. Keep the speaker, the pronoun pair and the tone of every line as decided before."
     )
 }
 /// Source text of this many previous pages also counts when picking a page's entries, so
@@ -729,7 +730,9 @@ impl Translator {
         translated
     }
 
-    /// Translates again the lines that kept some Han, kana or hangul in a language that does not
+    /// Translates again the lines that hold a word glued from several others (see
+    /// `has_glued_words`, which makes the renderer shrink the line), and the lines that kept some
+    /// Han, kana or hangul in a language that does not
     /// use them (a name copied with its Japanese honorific that `latinize_all` could not read, a
     /// word left in the source language). Such a line is laid out as vertical Japanese by the
     /// renderer. A line that is mostly of those scripts, or the source itself, is a sound or a
@@ -744,7 +747,8 @@ impl Translator {
     ) -> Vec<String> {
         let leaks = |index: usize, translated: &[String]| {
             loop_guard::needs_translation(&request.segments[index])
-                && script_guard::leaks_foreign_script(&request.segments[index], &translated[index])
+                && (script_guard::leaks_foreign_script(&request.segments[index], &translated[index])
+                    || script_guard::has_glued_words(&translated[index]))
         };
         let flagged: Vec<usize> = (0..translated.len())
             .filter(|&index| leaks(index, &translated))
@@ -755,7 +759,7 @@ impl Translator {
         tracing::warn!(
             count = flagged.len(),
             sources = ?preview(&request.segments, &flagged),
-            "translations keep Han, kana or hangul their language does not use; translating them again"
+            "translations keep a foreign script or glue words together; translating them again"
         );
         let note = foreign_script_note(request.target_language);
         let mut retry = request.select(&flagged);
@@ -782,7 +786,7 @@ impl Translator {
                     tracing::warn!(
                         count = still.len(),
                         sources = ?preview(&request.segments, &still),
-                        "lines still keep Han, kana or hangul their language does not use"
+                        "lines still keep a foreign script or glued words"
                     );
                 }
             }

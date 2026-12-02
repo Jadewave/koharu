@@ -346,6 +346,38 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_strip_balloon_keeps_most_of_the_size_its_box_gets() {
+        let text = "Đây chính là của Chị Maya…";
+        for (width, height) in [(90.0f32, 330.0f32), (60.0, 220.0), (140.0, 330.0)] {
+            let mut boxed = descriptor(text);
+            boxed.width = width;
+            boxed.height = height;
+            let in_box = TextRenderer::new().render_descriptor(&boxed).unwrap();
+            let mut balloon = boxed.clone();
+            let corner = 12.0;
+            balloon.balloon_contour = Some(vec![
+                (corner, 0.0),
+                (width - corner, 0.0),
+                (width, corner),
+                (width, height - corner),
+                (width - corner, height),
+                (corner, height),
+                (0.0, height - corner),
+                (0.0, corner),
+            ]);
+            let in_balloon = TextRenderer::new().render_descriptor(&balloon).unwrap();
+            // Straight sides leave no curve for the text to avoid: the margin of a round balloon
+            // would otherwise take a third of the size.
+            assert!(
+                in_balloon.metadata.font_size >= 0.85 * in_box.metadata.font_size,
+                "{width}x{height}: {} in the balloon, {} in the box",
+                in_balloon.metadata.font_size,
+                in_box.metadata.font_size
+            );
+        }
+    }
+
+    #[test]
     fn a_set_size_is_the_size_drawn_when_it_fits() {
         let mut node = descriptor("Hello");
         node.auto_fit = false;

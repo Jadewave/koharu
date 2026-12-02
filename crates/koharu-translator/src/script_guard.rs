@@ -135,9 +135,32 @@ pub(crate) fn leaks_foreign_script(source: &str, translated: &str) -> bool {
     foreign > 0 && foreign * 2 <= letters && translated.trim() != source.trim()
 }
 
+/// Whether a translation holds a word glued from several others, as 'hơiGeneratedDifficult': a
+/// long run of letters in which a capital follows a small letter more than once. A name written
+/// in camel case (YouTube, iPhone) has one such change, and no space to break it at would make
+/// the renderer shrink the whole text to fit that one word in its balloon.
+pub(crate) fn has_glued_words(translated: &str) -> bool {
+    translated.split_whitespace().any(|word| {
+        let letters: Vec<char> = word.chars().filter(|character| character.is_alphabetic()).collect();
+        let changes = letters
+            .windows(2)
+            .filter(|pair| pair[0].is_lowercase() && pair[1].is_uppercase())
+            .count();
+        letters.len() >= 12 && changes >= 2
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_glued_together_are_reported() {
+        assert!(has_glued_words("Buông nhìn hơiGeneratedDifficult... nhưng tính chất"));
+        assert!(!has_glued_words("Anh xem YouTube và dùng iPhone à?"));
+        assert!(!has_glued_words("Thoạt nhìn hơi khó gần… nhưng rất dịu dàng"));
+        assert!(!has_glued_words(""));
+    }
 
     #[test]
     fn honorifics_after_a_latin_name_are_latinized() {

@@ -518,7 +518,7 @@ fn in_path<'a>(
         },
         pitch: pitch.max(0.01),
         lead,
-        air: size * scale * inset,
+        air: size * scale * inset * outline.curvature,
         frame: physical(
             styled.vertical,
             outline.bounds.x0,
@@ -872,8 +872,9 @@ mod tests {
 
     #[test]
     fn a_balloon_s_text_too_long_for_it_runs_past_its_top_and_foot_not_its_sides() -> Result<()> {
-        // Eight words 25 long at their set size in a balloon 60 wide and 40
-        // tall, whose margin leaves lines 40 long: a word to a line.
+        // Eight words 35 long at their set size in a balloon 60 wide and 40
+        // tall, whose straight sides take little margin and leave lines about
+        // 56 long: a word to a line.
         let frame: Frame = serde_json::from_value(serde_json::json!({
             "path": {"path": "M0 0 L60 0 L60 40 L0 40 Z", "fit": "none", "anchor": "center"}
         }))?;
@@ -888,8 +889,8 @@ mod tests {
             frame: frame.clone(),
             ruby: Vec::new(),
         };
-        let mut words = vec![word(25.0, Break::Normal); 7];
-        words.push(word(25.0, Break::End));
+        let mut words = vec![word(35.0, Break::Normal); 7];
+        words.push(word(35.0, Break::End));
         let (segments, placed) = fit(&styled, &Room::new(&frame, false), |_| words.clone());
         assert!(placed.overflowed);
         assert_eq!(placed.lines.len(), 8);

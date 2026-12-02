@@ -97,11 +97,39 @@ pub(super) struct Outline {
     /// Each corner's block position, in order.
     corners: Vec<f64>,
     pub bounds: Rect,
+    /// How much of its margin the shape asks for, from `STRAIGHT` to 1: see `curvature`.
+    pub curvature: f32,
 }
+
+/// The share of the fit's margin a shape that fills its bounding box asks for: its straight
+/// sides leave no curve for the text to run into, so a narrow strip keeps nearly all its width.
+const STRAIGHT: f32 = 0.2;
+
+/// The share of its bounding box an ellipse fills, whose curved sides ask for the whole margin.
+const ELLIPSE_FILL: f64 = std::f64::consts::FRAC_PI_4;
 
 /// The spans inside an outline all along a band. A balloon has a span or two,
 /// so they stay off the heap.
 pub(super) type Spans = SmallVec<[(f64, f64); 4]>;
+
+/// How much of the margin an outline asks for: 1 for a shape as round as an ellipse or rounder,
+/// down to `STRAIGHT` for one that fills its bounding box. The margin keeps text off curved
+/// sides, where a line's room narrows; a shape with straight sides needs little of it, and a
+/// whole line height of margin on each side would take half of a narrow caption's width.
+fn curvature(edges: &[(Point, Point)], bounds: Rect) -> f32 {
+    let area = edges
+        .iter()
+        .map(|(a, b)| a.x * b.y - b.x * a.y)
+        .sum::<f64>()
+        .abs()
+        / 2.0;
+    let box_area = bounds.width() * bounds.height();
+    if box_area <= 0.0 {
+        return 1.0;
+    }
+    let empty = (1.0 - (area / box_area).clamp(0.0, 1.0)) / (1.0 - ELLIPSE_FILL);
+    (empty as f32).clamp(STRAIGHT, 1.0)
+}
 
 impl Outline {
     pub(super) fn new(path: &BezPath, vertical: bool) -> Self {
@@ -143,10 +171,12 @@ impl Outline {
         let mut corners: Vec<f64> = edges.iter().map(|(start, _)| start.y).collect();
         corners.sort_unstable_by(f64::total_cmp);
         corners.dedup();
+        let curvature = curvature(&edges, bounds);
         Self {
             edges,
             corners,
             bounds,
+            curvature,
         }
     }
 
