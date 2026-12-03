@@ -143,6 +143,7 @@ const preferences: Preferences = {
       generation: { vision: true, reasoning: false },
       analysis: null,
       batch_pages: 1,
+      overlap_pages: 0,
       max_segments: 40,
       target_language: 'en-US',
       instructions: null,
