@@ -22,6 +22,15 @@ pub struct ExpectedPair {
     pub yours: String,
 }
 
+/// A line of an earlier page that is translated already: sent again as context only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EarlierLine {
+    /// The page of the line, as an index among `TranslationRequest::page_images`.
+    pub page: usize,
+    pub source: String,
+    pub translation: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranslationRequest {
     pub segments: Vec<String>,
@@ -35,6 +44,11 @@ pub struct TranslationRequest {
     pub page_images: Vec<Arc<DynamicImage>>,
     /// For each segment, the index of its page among `page_images`. Empty for one page.
     pub segment_pages: Vec<usize>,
+    /// How many of the first `page_images` are earlier pages, translated already and sent as
+    /// context only: they carry no outlines and none of their lines is a segment.
+    pub earlier_pages: usize,
+    /// The lines of those earlier pages with the translations made for them.
+    pub earlier_lines: Vec<EarlierLine>,
     /// For each segment, the words its notes decided for it (`None` where the notes give none).
     /// Empty when the page has no notes. The translation is held to them.
     pub pairs: Vec<Option<ExpectedPair>>,
@@ -62,6 +76,8 @@ impl TranslationRequest {
             image: None,
             page_images: Vec::new(),
             segment_pages: Vec::new(),
+            earlier_pages: 0,
+            earlier_lines: Vec::new(),
             pairs: Vec::new(),
             speakers: false,
             drafts: Vec::new(),
@@ -97,6 +113,16 @@ impl TranslationRequest {
     ) -> Self {
         self.page_images = images;
         self.segment_pages = segment_pages;
+        self
+    }
+
+    /// Tells the model that the first `pages` of the page images are earlier pages, translated
+    /// already, and gives their lines with the translations: context to follow the story and to
+    /// keep names, terms and words of address as they were.
+    #[must_use]
+    pub fn with_earlier_pages(mut self, pages: usize, lines: Vec<EarlierLine>) -> Self {
+        self.earlier_pages = pages;
+        self.earlier_lines = lines;
         self
     }
 

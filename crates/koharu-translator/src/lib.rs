@@ -27,7 +27,9 @@ use local::LocalTranslator;
 
 pub use analysis::{AnalysisConfig, AnalysisModel, AnalysisPage, AnalysisSelection, PageAnalysis};
 pub use remote::{TokenUsage, Tokens};
-pub use backend::{ExpectedPair, GlossaryEntry, TranslationContext, TranslationRequest};
+pub use backend::{
+    EarlierLine, ExpectedPair, GlossaryEntry, TranslationContext, TranslationRequest,
+};
 pub use polish::Polished;
 
 /// Whether a segment has anything to translate: sound effects made only of punctuation or

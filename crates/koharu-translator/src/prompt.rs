@@ -12,6 +12,15 @@ pub(crate) fn prompts(request: &TranslationRequest) -> anyhow::Result<(String, S
         source_language: request.source_language,
         target_language: request.target_language,
         context: &request.context,
+        earlier_lines: request
+            .earlier_lines
+            .iter()
+            .map(|line| EarlierLineInput {
+                page: line.page + 1,
+                text: &line.source,
+                translation: &line.translation,
+            })
+            .collect(),
         segments: request
             .segments
             .iter()
@@ -740,6 +749,12 @@ fn translation_rules(request: &TranslationRequest) -> String {
             "},
             count = request.page_images.len(),
         ).trim_end());
+        if request.earlier_pages > 0 {
+            prompt.push_str(&format!(
+                "\nThe first {earlier} images are earlier pages that are translated already. They are context only: they carry no outlines, their lines and the translations made for them are in `earlier_lines` (with their page), and none of them is to be translated again. Use them to follow the story and to keep every name, term and word of address as it was in those translations.",
+                earlier = request.earlier_pages,
+            ));
+        }
     } else if request.image.is_some() || request.page_images.len() == 1 {
         prompt.push_str("\n\n");
         prompt.push_str(indoc! {"
@@ -796,7 +811,18 @@ struct TranslationInput<'a> {
     source_language: Option<Language>,
     target_language: Language,
     context: &'a [TranslationContext],
+    /// Lines of earlier pages with their translations: context only, never to be translated.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    earlier_lines: Vec<EarlierLineInput<'a>>,
     segments: Vec<TranslationInputSegment<'a>>,
+}
+
+#[derive(Serialize)]
+struct EarlierLineInput<'a> {
+    /// 1-based page of the line among the attached images.
+    page: usize,
+    text: &'a str,
+    translation: &'a str,
 }
 
 #[derive(Serialize)]
@@ -1122,6 +1148,33 @@ mod tests {
         let blank = || std::sync::Arc::new(image::DynamicImage::new_rgb8(1, 1));
         TranslationRequest::new(["a", "b", "c"], language)
             .with_pages(vec![blank(), blank()], vec![0, 0, 1])
+    }
+
+    #[test]
+    fn earlier_pages_are_sent_as_context_and_never_as_segments() {
+        let blank = || std::sync::Arc::new(image::DynamicImage::new_rgb8(1, 1));
+        // The first image is an earlier page; the segments are on the two pages after it.
+        let request = TranslationRequest::new(["a", "b"], Language::English)
+            .with_pages(vec![blank(), blank(), blank()], vec![1, 2])
+            .with_earlier_pages(
+                1,
+                vec![crate::EarlierLine {
+                    page: 0,
+                    source: "before".into(),
+                    translation: "trước".into(),
+                }],
+            );
+        let (system, user) = prompts(&request).unwrap();
+        assert!(system.contains("The first 1 images are earlier pages"));
+        let input: serde_json::Value = serde_json::from_str(&user).unwrap();
+        assert_eq!(input["earlier_lines"][0]["page"], 1);
+        assert_eq!(input["earlier_lines"][0]["translation"], "trước");
+        assert_eq!(input["segments"].as_array().unwrap().len(), 2);
+        assert_eq!(input["segments"][0]["page"], 2);
+        // A request with no earlier page does not mention them.
+        let plain = prompts(&two_pages(Language::English)).unwrap();
+        assert!(!plain.1.contains("earlier_lines"));
+        assert!(!plain.0.contains("earlier pages"));
     }
 
     #[test]

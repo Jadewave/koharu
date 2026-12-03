@@ -16,7 +16,7 @@
 //! each. A page is the
 //! cleaned page (the lettering erased, a red box with the number of the OCR line where each
 //! line stood), encoded as lossless WebP, followed in the prompt by its OCR text. The first
-//! `overlap_pages` pages of a window are the last pages of the window before it: they are sent
+//! `AnalysisSelection::overlap_pages` pages of a window are the last pages of the window before it: they are sent
 //! again as context only, with what was read of them, so that a conversation that crosses the
 //! end of a window is not cut and a character keeps the same label.
 //!
@@ -72,6 +72,11 @@ pub struct AnalysisSelection {
     /// How many pages (pictures) one request carries, the pages repeated from the window before
     /// it included. A local model has a limited context: give it fewer pages.
     pub batch_pages: usize,
+    /// How many of the last pages of a window are sent again with the next one, as context
+    /// only: a conversation that crosses the end of a window is not cut and a character keeps
+    /// the same label. The pages are never all context: a window has at least one page of its
+    /// own.
+    pub overlap_pages: usize,
 }
 
 /// `[analysis]` of the configuration file: how the pages are read and what the final
@@ -79,9 +84,6 @@ pub struct AnalysisSelection {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnalysisConfig {
-    /// How many of the last pages of a window are sent again with the next one, as context
-    /// only. The pages are never all context: a window has at least one page of its own.
-    pub overlap_pages: usize,
     /// Translates every page again after the analysis (see `polish`): the first model of
     /// `translate_models` that answers writes the final translation. Off: the model the user
     /// chose writes it from the notes and the drafts of the analysis model.
@@ -127,7 +129,6 @@ const fn yes() -> bool {
 impl Default for AnalysisConfig {
     fn default() -> Self {
         Self {
-            overlap_pages: 2,
             // The analysis model only reads and drafts: the model the user chose writes the final
             // translation. DeepSeek does it, without thinking, when `translate` is turned on.
             translate: false,
@@ -1699,7 +1700,7 @@ impl Translator {
                 break;
             }
             let (context, own) =
-                window(next, pages.len(), selection.batch_pages.max(1), config.overlap_pages);
+                window(next, pages.len(), selection.batch_pages.max(1), selection.overlap_pages);
             let context: Vec<usize> = context.collect();
             next = own.end;
             // The pages of the window the model has not read yet.
@@ -2170,7 +2171,7 @@ mod tests {
     #[test]
     fn the_defaults_name_no_model_for_the_analysis() {
         let config = AnalysisConfig::default();
-        assert_eq!(config.overlap_pages, 2);
+        assert_eq!(config.story_chars, 4000);
         // The analysis model only drafts: the model the user chose translates, and DeepSeek takes
         // over only when `translate` is turned on.
         assert!(!config.translate);
@@ -2179,10 +2180,10 @@ mod tests {
         // A file written for an older version is still read: the settings that are gone (the
         // chain of analysis models is chosen in the translation settings now) are ignored.
         let parsed: AnalysisConfig = serde_json::from_str(
-            r#"{"models": [{"model": "a/b"}], "enabled": false, "reasoning": true, "overlap_pages": 5}"#,
+            r#"{"models": [{"model": "a/b"}], "enabled": false, "reasoning": true, "story_chars": 5}"#,
         )
         .unwrap();
-        assert_eq!(parsed.overlap_pages, 5);
+        assert_eq!(parsed.story_chars, 5);
     }
 
     #[test]
