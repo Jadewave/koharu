@@ -125,6 +125,7 @@ impl Arguments {
                 generation: GenerationConfig::default(),
                 analysis: None,
                 batch_pages: 1,
+                overlap_pages: 0,
                 max_segments: 40,
                 target_language: self.target_language,
                 instructions: self.translation_instructions.clone(),
