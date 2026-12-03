@@ -22,6 +22,7 @@ import { Switch } from '@koharu/ui/components/switch'
 
 const LOCAL_BATCH_PAGES = 4
 const HOSTED_BATCH_PAGES = 12
+const OVERLAP_PAGES = 2
 
 /** The model that reads the pages before the translation: any local or cloud model, or none. */
 export function AnalysisPreferences({
@@ -112,6 +113,7 @@ export function AnalysisPreferences({
                   vision: model.vision ?? false,
                   reasoning: false,
                   batch_pages: value?.batch_pages ?? (local ? LOCAL_BATCH_PAGES : HOSTED_BATCH_PAGES),
+                  overlap_pages: value?.overlap_pages ?? OVERLAP_PAGES,
                 })
                 setOpen(false)
               }}
@@ -155,6 +157,18 @@ export function AnalysisPreferences({
               min={1}
               step={1}
               onChange={(batch_pages) => update({ batch_pages: batch_pages ?? HOSTED_BATCH_PAGES })}
+            />
+          </PreferenceRow>
+          <PreferenceRow
+            title={t('settings.translation.analysisOverlapPages')}
+            description={t('settings.translation.analysisOverlapPagesDescription')}
+          >
+            <NumberField
+              label={t('settings.translation.analysisOverlapPages')}
+              value={value.overlap_pages}
+              min={0}
+              step={1}
+              onChange={(overlap_pages) => update({ overlap_pages: overlap_pages ?? OVERLAP_PAGES })}
             />
           </PreferenceRow>
         </>
