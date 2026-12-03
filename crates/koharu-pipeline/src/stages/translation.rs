@@ -12,7 +12,8 @@ use koharu_scene::{
     Translation,
 };
 use koharu_translator::{
-    AnalysisPage, PageAnalysis, Provider, TranslationRequest, Translator, needs_translation,
+    AnalysisPage, EarlierLine, PageAnalysis, Provider, TranslationRequest, Translator,
+    needs_translation,
 };
 
 use crate::TranslationConfig;
@@ -31,6 +32,10 @@ pub(super) struct Processor {
     /// What the analysis model learned about each page before the translation began: the
     /// notes the translation model reads with the page and the corrections of its OCR text.
     analysis: Mutex<BTreeMap<EntityId, PageAnalysis>>,
+    /// The lines of the pages translated in this run, by page: each line's source text and its
+    /// translation. The pages just before a request are sent again with it as context
+    /// (`overlap_pages`).
+    history: Mutex<BTreeMap<EntityId, Vec<(String, String)>>>,
 }
 
 impl Processor {
@@ -40,7 +45,14 @@ impl Processor {
             translator,
             pending: Mutex::new(BTreeMap::new()),
             analysis: Mutex::new(BTreeMap::new()),
+            history: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn history(&self) -> std::sync::MutexGuard<'_, BTreeMap<EntityId, Vec<(String, String)>>> {
+        self.history
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     fn analysis(&self) -> std::sync::MutexGuard<'_, BTreeMap<EntityId, PageAnalysis>> {
@@ -73,6 +85,7 @@ impl Processor {
     ) -> bool {
         // A new run: whatever an earlier run left over is stale, and the tokens are counted anew.
         self.pending().clear();
+        self.history().clear();
         self.analysis().clear();
         self.translator.reset_token_usage();
         let Some(selection) = self.config.analysis.as_ref() else {
@@ -253,6 +266,7 @@ impl Processor {
     ) -> Result<(&'static str, BTreeMap<EntityId, String>)> {
         let local = self.config.model.provider == Provider::Local;
         let mut pages = vec![current.clone()];
+        let mut page_ids = vec![input.page];
         let mut images: Vec<Arc<DynamicImage>> = Vec::new();
         // A page the vision models read is translated from text alone: their notes say who
         // speaks to whom and with which words, and their corrections replace the OCR errors.
@@ -313,6 +327,35 @@ impl Processor {
             images.push(image);
         }
         let with_images = !images.is_empty();
+        // The pages translated just before this request, sent again as context.
+        let mut earlier_images: Vec<Arc<DynamicImage>> = Vec::new();
+        let mut earlier_lines: Vec<EarlierLine> = Vec::new();
+        if with_images
+            && self.config.overlap_pages > 0
+            && input.entities.is_none()
+            && input.region.is_none()
+            && let Some(order) = input.pages.as_deref()
+            && let Some(position) = order.iter().position(|page| *page == input.page)
+        {
+            let first = position.saturating_sub(self.config.overlap_pages);
+            let history = self.history().clone();
+            for &page in &order[first..position] {
+                let Some(lines) = history.get(&page).filter(|lines| !lines.is_empty()) else {
+                    continue;
+                };
+                let Some(image) = input.images.get(&input.scene, page, "source").await? else {
+                    continue;
+                };
+                let index = earlier_images.len();
+                earlier_images.push(image);
+                earlier_lines.extend(lines.iter().map(|(source, translation)| EarlierLine {
+                    page: index,
+                    source: source.clone(),
+                    translation: translation.clone(),
+                }));
+            }
+        }
+        let earlier = earlier_images.len();
         if with_images
             && input.entities.is_none()
             && input.region.is_none()
@@ -340,6 +383,7 @@ impl Processor {
                 total += count;
                 images.push(image);
                 pages.push(texts);
+                page_ids.push(page);
             }
         }
 
@@ -356,7 +400,7 @@ impl Processor {
             }
             for &target in &translatable {
                 segments.push(texts.targets[target].1.clone());
-                segment_pages.push(index);
+                segment_pages.push(index + earlier);
             }
         }
         if let Some(analysis) = analysis.as_ref().filter(|_| notes.is_some()) {
@@ -368,8 +412,9 @@ impl Processor {
         let expected = segments.len();
         tracing::info!(
             pages = pages.len(),
+            earlier_pages = earlier,
             segments = expected,
-            images = marked.len(),
+            images = marked.len() + earlier,
             analysed = notes.is_some(),
             "translating pages together"
         );
@@ -398,8 +443,11 @@ impl Processor {
             request = request.with_instructions(instructions);
         }
         if with_images {
-            request = if local || marked.len() > 1 {
-                request.with_pages(marked, segment_pages)
+            request = if local || marked.len() + earlier > 1 {
+                let all = earlier_images.into_iter().chain(marked).collect();
+                request
+                    .with_pages(all, segment_pages)
+                    .with_earlier_pages(earlier, earlier_lines)
             } else if let Some(image) = marked.into_iter().next() {
                 request.with_image(image)
             } else {
@@ -425,18 +473,22 @@ impl Processor {
         let mut translated = translated.into_iter();
         let mut own = BTreeMap::new();
         let mut pending = self.pending();
+        let mut history = self.history();
         for (index, texts) in pages.iter().enumerate() {
+            let mut lines = Vec::new();
             for target in texts.translatable() {
                 let Some(text) = translated.next() else {
                     break;
                 };
                 let (content, source) = &texts.targets[target];
+                lines.push((source.clone(), text.clone()));
                 if index == 0 {
                     own.insert(*content, text);
                 } else {
                     pending.insert(*content, (source.clone(), text));
                 }
             }
+            history.insert(page_ids[index], lines);
         }
         Ok((provider, own))
     }
