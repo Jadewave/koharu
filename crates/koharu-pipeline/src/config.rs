@@ -205,6 +205,10 @@ pub struct TranslationConfig {
     /// page goes as an image whose outlines carry the numbers of its OCR lines, and the lines of
     /// all the pages follow in the text. 1 is a page at a time.
     pub batch_pages: usize,
+    /// How many of the pages translated just before a request are sent again with it, as images
+    /// with their lines and translations: context only, never translated twice. They keep
+    /// the story, the names and the words of address from one request to the next. 0 sends none.
+    pub overlap_pages: usize,
     /// The most OCR lines a request of several pages carries: no page is added to the request
     /// once its lines would pass this, which keeps the answer within the output limit. A single
     /// page is always translated whole.
@@ -221,6 +225,7 @@ impl Default for TranslationConfig {
             generation: GenerationConfig::default(),
             analysis: None,
             batch_pages: 1,
+            overlap_pages: 0,
             max_segments: 40,
             target_language: Language::English,
             instructions: None,
