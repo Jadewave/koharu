@@ -469,13 +469,6 @@ export type AnalysisSelection = {
 	 * it included. A local model has a limited context: give it fewer pages.
 	 */
 	batch_pages: number,
-	/**
-	 * How many of the last pages of a window are sent again with the next one, as context
-	 * only: a conversation that crosses the end of a window is not cut and a character keeps
-	 * the same label. The pages are never all context: a window has at least one page of its
-	 * own.
-	 */
-	overlap_pages: number,
 };
 
 export type ModelSelection = {
@@ -669,17 +662,18 @@ export type TranslationConfig = {
 	 */
 	batch_pages: number,
 	/**
-	 * How many of the pages translated just before a request are sent again with it, as images
-	 * with their lines and translations: context only, never translated twice. They keep
-	 * the story, the names and the words of address from one request to the next. 0 sends none.
-	 */
-	overlap_pages: number,
-	/**
 	 * The most OCR lines a request of several pages carries: no page is added to the request
 	 * once its lines would pass this, which keeps the answer within the output limit. A single
 	 * page is always translated whole.
 	 */
 	max_segments: number,
+	/**
+	 * The most characters of earlier translated pages replayed to `model` with each page, so
+	 * that names, terms and the way people speak stay the same through the work. Every earlier
+	 * page goes when they fit; when they do not, the latest lines go first and the rest of the
+	 * budget is spent on older lines that share names or words with the page. 0 sends none.
+	 */
+	context_chars: number,
 	target_language: string,
 	instructions: string | null,
 };

@@ -56,6 +56,16 @@ language, instructions, and generation options live under
 generation as detection, OCR, and inpainting. Provider connection settings are
 owned by `koharu-translator` under `[providers]`.
 
+Every page is translated with the earlier pages of the work as context. The
+processor reads them from the scene snapshot of the page, in project order and
+not in run order, so a page translated alone, resumed after a stop, or
+retranslated mid-book still sees what precedes it, and a line the user
+corrected is replayed as corrected. Only translations in the selected target
+language count. `context_chars` bounds what is replayed: every earlier line
+when they fit, otherwise the newest lines first and then the older lines that
+share rare character pairs (names, terms) with the page. The translator keeps
+no copy of these lines; it receives them in `TranslationRequest::context`.
+
 The translation processor delegates provider execution and local-model
 residency to `koharu_translator::Translator`, but the translator does not load
 or watch workflow configuration. Each result replaces the `Translation`

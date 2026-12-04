@@ -27,9 +27,7 @@ use local::LocalTranslator;
 
 pub use analysis::{AnalysisConfig, AnalysisModel, AnalysisPage, AnalysisSelection, PageAnalysis};
 pub use remote::{TokenUsage, Tokens};
-pub use backend::{
-    EarlierLine, ExpectedPair, GlossaryEntry, TranslationContext, TranslationRequest,
-};
+pub use backend::{ExpectedPair, GlossaryEntry, TranslationContext, TranslationRequest};
 pub use polish::Polished;
 
 /// Whether a segment has anything to translate: sound effects made only of punctuation or
@@ -46,11 +44,6 @@ pub use provider::{Provider, ProviderConfig, ProvidersConfig};
 /// The model that writes the glossary (names, terms, character profiles) every other model follows.
 const GLOSSARY_MODEL: &str = "gemma4-26b-a4b-uncensored";
 
-/// How many recent translated lines are replayed as context for the next page, so
-/// pronouns, names and tone stay the same from page to page.
-const MEMORY_PAIRS: usize = 10;
-/// Each remembered line is cut to this many characters to keep the prompt short.
-const MEMORY_SEGMENT_CHARS: usize = 80;
 
 /// The glossary is written once per run, after OCR has read every page and before the first
 /// page is translated. The glossary model reads this many source lines at a time...
@@ -253,21 +246,14 @@ fn glossary_selection() -> ModelSelection {
     }
 }
 
+/// What the translator keeps between requests to pick glossary entries. The earlier translated
+/// lines the model reads as context are not kept here: the caller sends them with each request
+/// (`TranslationRequest::context`), from the project, which holds the corrections of the user.
+#[derive(Default)]
 struct TranslationMemory {
     language: Option<Language>,
-    recent: VecDeque<TranslationContext>,
     /// Source text of the last few pages, to pick the glossary entries of implied characters.
     recent_pages: VecDeque<String>,
-}
-
-impl Default for TranslationMemory {
-    fn default() -> Self {
-        Self {
-            language: None,
-            recent: VecDeque::new(),
-            recent_pages: VecDeque::new(),
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -411,9 +397,6 @@ impl Translator {
 
         let generation = generation.for_model(selection);
 
-        if request.context.is_empty() {
-            request.context = self.recall(request.target_language);
-        }
         if let Some(block) = self.glossary_block(request.target_language, &request.segments) {
             request.instructions = Some(
                 match request.instructions.as_deref().map(str::trim) {
@@ -498,7 +481,7 @@ impl Translator {
             self.without_foreign_script(selection, generation, &request, translated)
                 .await
         };
-        self.remember(request.target_language, &request.segments, &translated);
+        self.remember(request.target_language, &request.segments);
         tracing::Span::current().record("outcome", "completed");
         Ok((provider_id, translated))
     }
@@ -861,7 +844,6 @@ impl Translator {
             .unwrap_or(false);
         if restarted && let Ok(mut memory) = self.memory.lock() {
             // Another work (or language): its first page must not see the lines of the last.
-            memory.recent.clear();
             memory.recent_pages.clear();
         }
         if restarted && let Ok(mut pairs) = self.pairs.lock() {
@@ -977,45 +959,15 @@ impl Translator {
         Ok(())
     }
 
-    /// Lines remembered from the previous pages of the same work and target language. They do
-    /// not expire: a work can take hours, and another work clears them when it begins.
-    fn recall(&self, language: Language) -> Vec<TranslationContext> {
-        let Ok(mut memory) = self.memory.lock() else {
-            return Vec::new();
-        };
-        if memory.language != Some(language) {
-            memory.recent.clear();
-            memory.recent_pages.clear();
-            return Vec::new();
-        }
-        memory.recent.iter().cloned().collect()
-    }
-
-    /// Remembers the lines that translated cleanly, newest last.
-    fn remember(&self, language: Language, sources: &[String], translations: &[String]) {
+    /// Remembers the source text of the page, newest last.
+    fn remember(&self, language: Language, sources: &[String]) {
         let Ok(mut memory) = self.memory.lock() else {
             return;
         };
         if memory.language != Some(language) {
-            memory.recent.clear();
             memory.recent_pages.clear();
         }
         memory.language = Some(language);
-        for (source, translation) in sources.iter().zip(translations) {
-            if !loop_guard::needs_translation(source)
-                || translation.trim() == source.trim()
-                || loop_guard::is_looping(source, translation)
-            {
-                continue;
-            }
-            memory.recent.push_back(TranslationContext {
-                source: source.chars().take(MEMORY_SEGMENT_CHARS).collect(),
-                translation: translation.chars().take(MEMORY_SEGMENT_CHARS).collect(),
-            });
-        }
-        while memory.recent.len() > MEMORY_PAIRS {
-            memory.recent.pop_front();
-        }
         let page: String = sources
             .iter()
             .filter(|source| loop_guard::needs_translation(source))
@@ -1031,10 +983,9 @@ impl Translator {
         }
     }
 
-    /// Forgets the remembered lines and the glossary, e.g. when another work begins.
+    /// Forgets the remembered pages and the glossary, e.g. when another work begins.
     pub fn forget(&self) {
         if let Ok(mut memory) = self.memory.lock() {
-            memory.recent.clear();
             memory.recent_pages.clear();
         }
         if let Ok(mut glossary) = self.glossary.lock() {

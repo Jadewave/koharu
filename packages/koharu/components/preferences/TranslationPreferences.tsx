@@ -123,18 +123,6 @@ export function TranslationPreferences({
           />
         </PreferenceRow>
         <PreferenceRow
-          title={t('settings.translation.overlapPages')}
-          description={t('settings.translation.overlapPagesDescription')}
-        >
-          <NumberField
-            label={t('settings.translation.overlapPages')}
-            value={value.overlap_pages}
-            min={0}
-            step={1}
-            onChange={(overlap_pages) => onChange({ ...value, overlap_pages: overlap_pages ?? 0 })}
-          />
-        </PreferenceRow>
-        <PreferenceRow
           title={t('settings.translation.maxSegments')}
           description={t('settings.translation.maxSegmentsDescription')}
         >
@@ -144,6 +132,20 @@ export function TranslationPreferences({
             min={1}
             step={1}
             onChange={(max_segments) => onChange({ ...value, max_segments: max_segments ?? 40 })}
+          />
+        </PreferenceRow>
+        <PreferenceRow
+          title={t('settings.translation.contextChars')}
+          description={t('settings.translation.contextCharsDescription')}
+        >
+          <NumberField
+            label={t('settings.translation.contextChars')}
+            value={value.context_chars}
+            min={0}
+            step={1000}
+            onChange={(context_chars) =>
+              onChange({ ...value, context_chars: context_chars ?? 12000 })
+            }
           />
         </PreferenceRow>
       </PreferenceSection>
