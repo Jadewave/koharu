@@ -13,6 +13,7 @@ mod prompt;
 mod provider;
 mod remote;
 mod script_guard;
+mod story;
 
 use std::{
     collections::VecDeque,
@@ -25,10 +26,11 @@ use koharu_ml::Device;
 use error::{Error, Result};
 use local::LocalTranslator;
 
-pub use analysis::{AnalysisConfig, AnalysisModel, AnalysisPage, PageAnalysis};
+pub use analysis::{AnalysisConfig, AnalysisModel, AnalysisPage, AnalysisSelection, PageAnalysis};
 pub use remote::{TokenUsage, Tokens};
 pub use backend::{ExpectedPair, GlossaryEntry, TranslationContext, TranslationRequest};
 pub use polish::Polished;
+pub use story::{RollingStory, StoryPages};
 
 /// Whether a segment has anything to translate: sound effects made only of punctuation or
 /// placeholder glyphs do not, and are not sent to the model.
@@ -44,11 +46,6 @@ pub use provider::{Provider, ProviderConfig, ProvidersConfig};
 /// The model that writes the glossary (names, terms, character profiles) every other model follows.
 const GLOSSARY_MODEL: &str = "gemma4-26b-a4b-uncensored";
 
-/// How many recent translated lines are replayed as context for the next page, so
-/// pronouns, names and tone stay the same from page to page.
-const MEMORY_PAIRS: usize = 10;
-/// Each remembered line is cut to this many characters to keep the prompt short.
-const MEMORY_SEGMENT_CHARS: usize = 80;
 
 /// The glossary is written once per run, after OCR has read every page and before the first
 /// page is translated. The glossary model reads this many source lines at a time...
@@ -72,10 +69,11 @@ const GLOSSARY_CHARACTER_MAX_ENTRIES: usize = 16;
 const GLOSSARY_ADDRESS_MAX_ENTRIES: usize = 24;
 /// Asked of the model when a translation opened with a subject its source line does not have.
 const NO_SUBJECT_NOTE: &str = "Strict retry: each of these lines was translated before with a wrong subject: either one (a pronoun or a name) that the source line does not contain, or 'con' / 'cháu' for a speaker who is not shown to be a child or a younger relative of the listener. Translate them again and start no line with a pronoun or a name unless the source line itself contains that subject or form of address. When the source states the speaker (I, 私, 我, 나), use a neutral 'tôi' (or the pronoun that fits the speaker's age and relationship), never 'con' or 'cháu' unless the line shows a family tie. Keep the speaker and the pronoun pair of every line as decided before.";
-/// Asked of the model when a translation kept Han, kana or hangul that its language does not use.
+/// Asked of the model when a translation kept Han, kana or hangul that its language does not use,
+/// or glued several words together.
 fn foreign_script_note(language: Language) -> String {
     format!(
-        "Strict retry: each of these lines was translated before with Japanese, Chinese or Korean characters (kana, kanji, hangul) left in it, and {language} does not use them. Translate the lines again entirely in {language}: write every name and every honorific in Latin letters (Yuu-kun, Rio-chan, Sasaki-san), turn every other word into {language}, and keep no character of those scripts. Keep the speaker, the pronoun pair and the tone of every line as decided before."
+        "Strict retry: each of these lines was translated before with Japanese, Chinese or Korean characters (kana, kanji, hangul) left in it, and {language} does not use them. Translate the lines again entirely in {language}: write every name and every honorific in Latin letters (Yuu-kun, Rio-chan, Sasaki-san), turn every other word into {language}, and keep no character of those scripts. Write every word on its own, with a space between words, and join no word of another language to it. Keep the speaker, the pronoun pair and the tone of every line as decided before."
     )
 }
 /// Source text of this many previous pages also counts when picking a page's entries, so
@@ -250,21 +248,14 @@ fn glossary_selection() -> ModelSelection {
     }
 }
 
+/// What the translator keeps between requests to pick glossary entries. The earlier translated
+/// lines the model reads as context are not kept here: the caller sends them with each request
+/// (`TranslationRequest::context`), from the project, which holds the corrections of the user.
+#[derive(Default)]
 struct TranslationMemory {
     language: Option<Language>,
-    recent: VecDeque<TranslationContext>,
     /// Source text of the last few pages, to pick the glossary entries of implied characters.
     recent_pages: VecDeque<String>,
-}
-
-impl Default for TranslationMemory {
-    fn default() -> Self {
-        Self {
-            language: None,
-            recent: VecDeque::new(),
-            recent_pages: VecDeque::new(),
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -408,9 +399,6 @@ impl Translator {
 
         let generation = generation.for_model(selection);
 
-        if request.context.is_empty() {
-            request.context = self.recall(request.target_language);
-        }
         if let Some(block) = self.glossary_block(request.target_language, &request.segments) {
             request.instructions = Some(
                 match request.instructions.as_deref().map(str::trim) {
@@ -495,7 +483,7 @@ impl Translator {
             self.without_foreign_script(selection, generation, &request, translated)
                 .await
         };
-        self.remember(request.target_language, &request.segments, &translated);
+        self.remember(request.target_language, &request.segments);
         tracing::Span::current().record("outcome", "completed");
         Ok((provider_id, translated))
     }
@@ -729,7 +717,9 @@ impl Translator {
         translated
     }
 
-    /// Translates again the lines that kept some Han, kana or hangul in a language that does not
+    /// Translates again the lines that hold a word glued from several others (see
+    /// `has_glued_words`, which makes the renderer shrink the line), and the lines that kept some
+    /// Han, kana or hangul in a language that does not
     /// use them (a name copied with its Japanese honorific that `latinize_all` could not read, a
     /// word left in the source language). Such a line is laid out as vertical Japanese by the
     /// renderer. A line that is mostly of those scripts, or the source itself, is a sound or a
@@ -744,7 +734,8 @@ impl Translator {
     ) -> Vec<String> {
         let leaks = |index: usize, translated: &[String]| {
             loop_guard::needs_translation(&request.segments[index])
-                && script_guard::leaks_foreign_script(&request.segments[index], &translated[index])
+                && (script_guard::leaks_foreign_script(&request.segments[index], &translated[index])
+                    || script_guard::has_glued_words(&translated[index]))
         };
         let flagged: Vec<usize> = (0..translated.len())
             .filter(|&index| leaks(index, &translated))
@@ -755,7 +746,7 @@ impl Translator {
         tracing::warn!(
             count = flagged.len(),
             sources = ?preview(&request.segments, &flagged),
-            "translations keep Han, kana or hangul their language does not use; translating them again"
+            "translations keep a foreign script or glue words together; translating them again"
         );
         let note = foreign_script_note(request.target_language);
         let mut retry = request.select(&flagged);
@@ -782,7 +773,7 @@ impl Translator {
                     tracing::warn!(
                         count = still.len(),
                         sources = ?preview(&request.segments, &still),
-                        "lines still keep Han, kana or hangul their language does not use"
+                        "lines still keep a foreign script or glued words"
                     );
                 }
             }
@@ -855,7 +846,6 @@ impl Translator {
             .unwrap_or(false);
         if restarted && let Ok(mut memory) = self.memory.lock() {
             // Another work (or language): its first page must not see the lines of the last.
-            memory.recent.clear();
             memory.recent_pages.clear();
         }
         if restarted && let Ok(mut pairs) = self.pairs.lock() {
@@ -971,45 +961,15 @@ impl Translator {
         Ok(())
     }
 
-    /// Lines remembered from the previous pages of the same work and target language. They do
-    /// not expire: a work can take hours, and another work clears them when it begins.
-    fn recall(&self, language: Language) -> Vec<TranslationContext> {
-        let Ok(mut memory) = self.memory.lock() else {
-            return Vec::new();
-        };
-        if memory.language != Some(language) {
-            memory.recent.clear();
-            memory.recent_pages.clear();
-            return Vec::new();
-        }
-        memory.recent.iter().cloned().collect()
-    }
-
-    /// Remembers the lines that translated cleanly, newest last.
-    fn remember(&self, language: Language, sources: &[String], translations: &[String]) {
+    /// Remembers the source text of the page, newest last.
+    fn remember(&self, language: Language, sources: &[String]) {
         let Ok(mut memory) = self.memory.lock() else {
             return;
         };
         if memory.language != Some(language) {
-            memory.recent.clear();
             memory.recent_pages.clear();
         }
         memory.language = Some(language);
-        for (source, translation) in sources.iter().zip(translations) {
-            if !loop_guard::needs_translation(source)
-                || translation.trim() == source.trim()
-                || loop_guard::is_looping(source, translation)
-            {
-                continue;
-            }
-            memory.recent.push_back(TranslationContext {
-                source: source.chars().take(MEMORY_SEGMENT_CHARS).collect(),
-                translation: translation.chars().take(MEMORY_SEGMENT_CHARS).collect(),
-            });
-        }
-        while memory.recent.len() > MEMORY_PAIRS {
-            memory.recent.pop_front();
-        }
         let page: String = sources
             .iter()
             .filter(|source| loop_guard::needs_translation(source))
@@ -1025,10 +985,9 @@ impl Translator {
         }
     }
 
-    /// Forgets the remembered lines and the glossary, e.g. when another work begins.
+    /// Forgets the remembered pages and the glossary, e.g. when another work begins.
     pub fn forget(&self) {
         if let Ok(mut memory) = self.memory.lock() {
-            memory.recent.clear();
             memory.recent_pages.clear();
         }
         if let Ok(mut glossary) = self.glossary.lock() {

@@ -1719,36 +1719,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "cqdb"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0bf51033d1eb0a901602e9b5ff8bff233ef48a32bd339cbce458b2f6e4c4bf4"
-dependencies = [
- "bitflags 2.13.1",
- "bstr",
-]
-
-[[package]]
 name = "crc32fast"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8498c871161e1742aaa9d52551b2d6ebdd4c3d45a3be423e3728f33b955be550"
 dependencies = [
  "cfg-if",
-]
-
-[[package]]
-name = "crfs"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b32234f40bc03a82d1955510f53053723d0e636bc13a4c99a07de2e491dad656"
-dependencies = [
- "anyhow",
- "bitflags 2.13.1",
- "bstr",
- "cqdb",
- "liblbfgs",
- "rand 0.9.5",
 ]
 
 [[package]]
@@ -4029,21 +4005,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "icu_locale"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe8fa57bcddc15cb921582ee5259c5b77da39f946f188ca5213fad24d9241236"
-dependencies = [
- "icu_collections",
- "icu_locale_core",
- "icu_locale_data",
- "icu_locale_fallback",
- "icu_provider",
- "tinystr",
- "zerovec",
-]
-
-[[package]]
 name = "icu_locale_core"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4056,12 +4017,6 @@ dependencies = [
  "writeable",
  "zerovec",
 ]
-
-[[package]]
-name = "icu_locale_data"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a64014dac577a11d8d2cee48517c73c1984bd72ab11031e934269bd3cefb2ad9"
 
 [[package]]
 name = "icu_locale_fallback"
@@ -5004,7 +4959,6 @@ dependencies = [
  "async-trait",
  "clap",
  "futures",
- "icu_locale_core",
  "image",
  "imageproc",
  "koharu-config",
@@ -5067,7 +5021,6 @@ dependencies = [
  "futures",
  "harfrust",
  "hypher",
- "icu_locale",
  "icu_locale_core",
  "icu_normalizer",
  "icu_properties",
@@ -5080,7 +5033,6 @@ dependencies = [
  "koharu-scene",
  "kurbo",
  "parking_lot",
- "pyvi",
  "quick_cache",
  "rayon",
  "serde",
@@ -5341,16 +5293,6 @@ checksum = "a9fd2f41a1cba099f79a0b6b6c35656cf7c03351a7bae8ff0f28f25270f929d2"
 dependencies = [
  "arbitrary",
  "cc",
-]
-
-[[package]]
-name = "liblbfgs"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f1c009b0026557d64756b39f531841781d2f5a72d90e923858d94278ef12fdd"
-dependencies = [
- "anyhow",
- "log",
 ]
 
 [[package]]
@@ -7332,17 +7274,6 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
-
-[[package]]
-name = "pyvi"
-version = "0.1.0"
-source = "git+https://github.com/koharu-rs/pyvi?rev=37f5c15eb69f14ddae55378278b53b31bbe93ebc#37f5c15eb69f14ddae55378278b53b31bbe93ebc"
-dependencies = [
- "crfs",
- "icu_normalizer",
- "icu_properties",
- "regex",
-]
 
 [[package]]
 name = "qoi"

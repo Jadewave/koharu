@@ -224,13 +224,14 @@ fn typeset_text(descriptor: &TextNodeDescriptor, language: LanguageIdentifier) -
                 italic: descriptor
                     .font_style
                     .map(|style| style != FontStyle::Normal),
-                // A fitting text starts from the size it was given, which the fit then grows or shrinks
-                // to its frame; a set one is the size drawn.
-                size: descriptor.font_size.map(f64::from),
+                // An automatic fit finds its own size; a set one is the size drawn.
+                size: match descriptor.auto_fit {
+                    true => None,
+                    false => descriptor.font_size.map(f64::from),
+                },
                 fill: Some(rgba(descriptor.foreground_color)),
                 stroke: descriptor.stroke.map(|stroke| rgba(stroke.color)),
                 stroke_width: descriptor.stroke.map(|stroke| f64::from(stroke.width_px)),
-                ..CharStyle::default()
             },
             align: Some(match descriptor.alignment {
                 TextAlign::Left => Align::Start,
@@ -246,7 +247,6 @@ fn typeset_text(descriptor: &TextNodeDescriptor, language: LanguageIdentifier) -
             WritingMode::VerticalRl => Direction::Vertical,
         },
         language,
-        transform: Affine::IDENTITY,
     }
 }
 
@@ -339,18 +339,42 @@ mod tests {
             assert!((0.0..=node.width).contains(x), "x {x}");
             assert!((0.0..=node.height).contains(y), "y {y}");
         }
-        assert!(
-            rendered.diagnostics.is_empty(),
-            "{:?}",
-            rendered.diagnostics
-        );
+        assert!(rendered.diagnostics.is_empty(), "{:?}", rendered.diagnostics);
         // An automatic fit grows the text past the engine's starting size to fill the room.
-        assert!(
-            rendered.metadata.font_size > 12.0,
-            "{}",
-            rendered.metadata.font_size
-        );
+        assert!(rendered.metadata.font_size > 12.0, "{}", rendered.metadata.font_size);
         assert_eq!(rendered.metadata.color, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_narrow_strip_balloon_keeps_most_of_the_size_its_box_gets() {
+        let text = "Đây chính là của Chị Maya…";
+        for (width, height) in [(90.0f32, 330.0f32), (60.0, 220.0), (140.0, 330.0)] {
+            let mut boxed = descriptor(text);
+            boxed.width = width;
+            boxed.height = height;
+            let in_box = TextRenderer::new().render_descriptor(&boxed).unwrap();
+            let mut balloon = boxed.clone();
+            let corner = 12.0;
+            balloon.balloon_contour = Some(vec![
+                (corner, 0.0),
+                (width - corner, 0.0),
+                (width, corner),
+                (width, height - corner),
+                (width - corner, height),
+                (corner, height),
+                (0.0, height - corner),
+                (0.0, corner),
+            ]);
+            let in_balloon = TextRenderer::new().render_descriptor(&balloon).unwrap();
+            // Straight sides leave no curve for the text to avoid: the margin of a round balloon
+            // would otherwise take a third of the size.
+            assert!(
+                in_balloon.metadata.font_size >= 0.85 * in_box.metadata.font_size,
+                "{width}x{height}: {} in the balloon, {} in the box",
+                in_balloon.metadata.font_size,
+                in_box.metadata.font_size
+            );
+        }
     }
 
     #[test]
@@ -409,10 +433,7 @@ mod tests {
         assert!(glyphs.len() >= 10, "{} glyphs", glyphs.len());
         // The first column's glyphs share an x and go down.
         let first = glyphs[0];
-        let down = glyphs
-            .iter()
-            .filter(|(x, _)| (x - first.0).abs() < 1.0)
-            .count();
+        let down = glyphs.iter().filter(|(x, _)| (x - first.0).abs() < 1.0).count();
         assert!(down >= 5, "{down} glyphs in the first column");
     }
 }

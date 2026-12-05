@@ -35,20 +35,17 @@ const GROUP: u8 = 12;
 
 /// A rectangle of the page.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Rect {
-    pub(crate) x: i32,
-    pub(crate) y: i32,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
+pub(super) struct Rect {
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) width: u32,
+    pub(super) height: u32,
 }
 
 /// Where the page's lettering sits: the boxes of its text, the polygons of
 /// its balloons, and the boxes of its panels, in page pixels.
 #[derive(Default)]
 pub(super) struct Layout {
-    /// The masks the page's lettering own, each over the rectangle it covers.
-    pub(super) blocks: Vec<(Rect, GrayImage)>,
-    /// The boxes of the text that has no mask of its own.
     pub(super) texts: Vec<[f32; 4]>,
     pub(super) balloons: Vec<Vec<(f32, f32)>>,
     pub(super) panels: Vec<[f32; 4]>,
@@ -180,30 +177,7 @@ fn own(regions: &[Region], window: &Window, cut: &GrayImage) -> GrayImage {
 /// taking it, then the mask no box holds, grouped by closeness.
 fn blocks(mask: &GrayImage, layout: &Layout) -> Vec<Block> {
     let (width, height) = mask.dimensions();
-    let mut blocks = Vec::new();
-    let mut taken = vec![false; width as usize * height as usize];
-
-    // Each lettering's own mask, where the page's mask still holds it: a stroke a person erased
-    // is no longer the block's.
-    for (rect, own) in &layout.blocks {
-        let pixels: Vec<(u32, u32)> = masked(*rect, own)
-            .filter(|&(x, y)| {
-                x < width
-                    && y < height
-                    && mask.get_pixel(x, y).0[0] != 0
-                    && !taken[(y * width + x) as usize]
-            })
-            .collect();
-        for &(x, y) in &pixels {
-            taken[(y * width + x) as usize] = true;
-        }
-        if let Some(block) = block(&pixels, layout) {
-            blocks.push(block);
-        }
-    }
-
-    // The text with no mask of its own: the smallest box holding a pixel takes it.
-    let mut owner: Vec<Option<u32>> = vec![None; taken.len()];
+    let mut owner: Vec<Option<u32>> = vec![None; width as usize * height as usize];
     // Larger boxes first, so that the smaller one a pixel lies in claims it last.
     let mut order: Vec<usize> = (0..layout.texts.len()).collect();
     let area = |[left, top, right, bottom]: [f32; 4]| (right - left) * (bottom - top);
@@ -216,22 +190,26 @@ fn blocks(mask: &GrayImage, layout: &Layout) -> Vec<Block> {
         let y1 = (bottom + SLACK).ceil().clamp(0.0, height as f32) as u32;
         for y in y0..y1 {
             for x in x0..x1 {
-                if mask.get_pixel(x, y).0[0] != 0 && !taken[(y * width + x) as usize] {
+                if mask.get_pixel(x, y).0[0] != 0 {
                     owner[(y * width + x) as usize] = Some(index as u32);
                 }
             }
         }
     }
 
-    let mut owned: Vec<Vec<(u32, u32)>> = vec![Vec::new(); layout.texts.len()];
-    for (at, owner) in owner.iter().enumerate() {
-        if let Some(index) = owner {
-            owned[*index as usize].push((at as u32 % width, at as u32 / width));
-            taken[at] = true;
+    let mut blocks = Vec::new();
+    let mut taken = vec![false; owner.len()];
+    for index in 0..layout.texts.len() as u32 {
+        let pixels: Vec<(u32, u32)> = owner
+            .iter()
+            .enumerate()
+            .filter(|(_, owner)| **owner == Some(index))
+            .map(|(at, _)| (at as u32 % width, at as u32 / width))
+            .collect();
+        for &(x, y) in &pixels {
+            taken[(y * width + x) as usize] = true;
         }
-    }
-    for pixels in &owned {
-        if let Some(block) = block(pixels, layout) {
+        if let Some(block) = block(&pixels, layout) {
             blocks.push(block);
         }
     }
@@ -386,7 +364,7 @@ fn inside(rect: Rect, x: u32, y: u32) -> bool {
 
 /// The pixels of `rect` whose centres `outline` holds, as `Shape::contains`
 /// tells them, a row at a time.
-pub(crate) fn held(outline: &BezPath, rect: Rect) -> GrayImage {
+fn held(outline: &BezPath, rect: Rect) -> GrayImage {
     let mut lines = BezPath::new();
     kurbo::flatten(outline, 0.1, |element| lines.push(element));
     // Where the outline crosses each row's middle, and which way.
@@ -470,54 +448,6 @@ mod tests {
                 y: 40,
                 width: 20,
                 height: 20
-            }
-        );
-    }
-
-    #[test]
-    fn a_lettering_with_its_own_mask_is_its_block_where_the_page_mask_still_holds_it() {
-        let mut image = paper(200, 100);
-        let mut mask = GrayImage::new(200, 100);
-        lettered(&mut image, &mut mask, [10, 10, 30, 30]);
-        // A stroke painted by hand, far from any lettering.
-        lettered(&mut image, &mut mask, [150, 70, 154, 74]);
-        // The lettering's own mask is wider than what the page's mask still holds of it: a column
-        // of it was erased.
-        let own = GrayImage::from_pixel(24, 24, Luma([255]));
-        for y in 10..30 {
-            mask.put_pixel(29, y, Luma([0]));
-        }
-        let layout = Layout {
-            blocks: vec![(
-                Rect {
-                    x: 8,
-                    y: 8,
-                    width: 24,
-                    height: 24,
-                },
-                own,
-            )],
-            ..Layout::default()
-        };
-        let blocks = blocks(&mask, &layout);
-        assert_eq!(blocks.len(), 2);
-        // Its block is the mask the page still holds, nothing past it.
-        assert_eq!(
-            blocks[0].rect,
-            Rect {
-                x: 10,
-                y: 10,
-                width: 19,
-                height: 20
-            }
-        );
-        assert_eq!(
-            blocks[1].rect,
-            Rect {
-                x: 150,
-                y: 70,
-                width: 4,
-                height: 4
             }
         );
     }

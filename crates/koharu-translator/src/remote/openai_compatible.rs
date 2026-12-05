@@ -84,10 +84,11 @@ pub(super) async fn translate(
     request: &TranslationRequest,
 ) -> Result<Vec<String>> {
     let (system, user) = prompt::prompts(request)?;
-    let images = match request.image.as_deref() {
-        Some(image) => vec![encode_image(image)?.data_url()],
-        None => Vec::new(),
-    };
+    let images = request
+        .images()
+        .iter()
+        .map(|image| encode_image(image).map(|encoded| encoded.data_url()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let text = chat_json(
         client,
         config,

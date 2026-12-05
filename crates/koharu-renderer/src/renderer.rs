@@ -723,12 +723,7 @@ impl Traversal<'_> {
             return Ok(None);
         }
         let authored = self.snapshot.component::<Geometry>(entity)?;
-        let placement = if let Some(placement) =
-            self.room_placement(entity, layout.angle_degrees, dependencies)?
-        {
-            // The room placement gave it, whatever it is placed in.
-            Some(placement)
-        } else if let Some(placement) = self.balloon_flows.get(&entity) {
+        let placement = if let Some(placement) = self.balloon_flows.get(&entity) {
             dependencies.extend(placement.dependencies.iter().cloned());
             Some(placement.clone())
         } else if let Some(placement) = self.balloon_flow(entity, dependencies)? {
@@ -829,29 +824,6 @@ impl Traversal<'_> {
                 angle_degrees: frame.angle_degrees,
             },
             dependencies: dependencies.iter().cloned().collect(),
-        }))
-    }
-
-    /// The layer's own room, the polygon of the page placement or the layout model left in its
-    /// typography, in the text's frame with the layer's angle, to fill as a balloon is.
-    fn room_placement(
-        &self,
-        entity: EntityId,
-        angle_degrees: Option<f32>,
-        dependencies: &mut BTreeSet<RenderDependency>,
-    ) -> Result<Option<ResolvedPlacement>> {
-        dependencies.insert(component_dependency::<Typography>(entity));
-        let Some(geometry) = room_geometry(&self.snapshot, entity)? else {
-            return Ok(None);
-        };
-        let Some(frame) = geometry_frame(&geometry, angle_degrees) else {
-            return Ok(None);
-        };
-        Ok(Some(ResolvedPlacement {
-            balloon_contour: Some(contour(&geometry, frame)),
-            geometry,
-            frame,
-            dependencies: Arc::from([]),
         }))
     }
 
@@ -1009,7 +981,7 @@ fn resolve_balloon_flows(snapshot: &Snapshot, page: EntityId) -> Result<BalloonF
             .collect::<Vec<_>>();
         let rooms = seeds
             .iter()
-            .map(|seed| room_geometry(snapshot, seed.layer))
+            .map(|seed| room_geometry(snapshot, seed.layer, &geometry))
             .collect::<Result<Vec<_>>>()?;
         let cells = (seeds.len() > 1 && rooms.iter().any(Option::is_none))
             .then(|| flow_cells(frame, &balloon_contour, &anchors));
@@ -1063,7 +1035,11 @@ fn resolve_balloon_flows(snapshot: &Snapshot, page: EntityId) -> Result<BalloonF
 
 /// The room the layout model gave a text layer in its balloon, as the polygon its path flattens
 /// to: its own share of the balloon where it has company, else the whole outline.
-fn room_geometry(snapshot: &Snapshot, layer: EntityId) -> Result<Option<Geometry>> {
+fn room_geometry(
+    snapshot: &Snapshot,
+    layer: EntityId,
+    balloon: &Geometry,
+) -> Result<Option<Geometry>> {
     let Some(typography) = snapshot.component::<Typography>(layer)? else {
         return Ok(None);
     };
@@ -1087,7 +1063,7 @@ fn room_geometry(snapshot: &Snapshot, layer: EntityId) -> Result<Option<Geometry
         points.pop();
     }
     Ok((points.len() >= 3).then(|| Geometry {
-        origin: koharu_scene::Origin::User,
+        origin: balloon.origin.clone(),
         points,
     }))
 }

@@ -9,7 +9,7 @@ use koharu_secrets::ExposeSecret;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use super::send_json;
+use super::{Chat, send_json};
 use crate::{
     GenerationConfig, Model, Provider, Result, TranslationRequest, backend::encode_image, prompt,
 };
@@ -31,16 +31,19 @@ pub(super) async fn translate(
     let api_key =
         koharu_secrets::get("openrouter")?.context("openrouter API key is not configured")?;
     let (system, user) = prompt::prompts(request)?;
-    let user_content = match request.image.as_deref() {
-        Some(image) => MessageContent::Parts(vec![
-            ContentPart::Text { text: user },
-            ContentPart::ImageUrl {
+    let images = request.images();
+    let user_content = if images.is_empty() {
+        MessageContent::Text(user)
+    } else {
+        let mut parts = vec![ContentPart::Text { text: user }];
+        for image in &images {
+            parts.push(ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: encode_image(image)?.data_url(),
                 },
-            },
-        ]),
-        None => MessageContent::Text(user),
+            });
+        }
+        MessageContent::Parts(parts)
     };
     let body = ChatRequest {
         model,
@@ -95,6 +98,75 @@ pub(super) async fn translate(
         &text,
         &request.segments,
     )?)
+}
+
+/// Asks the model for a JSON answer: the analysis of the work. The schema is not strict: it
+/// leaves properties optional, which strict structured outputs do not allow.
+pub(super) async fn chat_json(
+    client: &Client,
+    model: &str,
+    generation: &GenerationConfig,
+    chat: Chat,
+) -> Result<String> {
+    let api_key =
+        koharu_secrets::get("openrouter")?.context("openrouter API key is not configured")?;
+    let user_content = if chat.images.is_empty() {
+        MessageContent::Text(chat.user)
+    } else {
+        let mut parts = vec![ContentPart::Text { text: chat.user }];
+        parts.extend(chat.images.into_iter().map(|url| ContentPart::ImageUrl {
+            image_url: ImageUrl { url },
+        }));
+        MessageContent::Parts(parts)
+    };
+    let body = ChatRequest {
+        model,
+        messages: [
+            Message {
+                role: "system",
+                content: MessageContent::Text(chat.system),
+            },
+            Message {
+                role: "user",
+                content: user_content,
+            },
+        ],
+        temperature: generation.temperature,
+        top_p: generation.top_p,
+        max_tokens: generation.max_tokens,
+        frequency_penalty: generation.frequency_penalty,
+        presence_penalty: generation.presence_penalty,
+        reasoning: generation
+            .reasoning
+            .map(|enabled| ReasoningConfig { enabled }),
+        response_format: ResponseFormat {
+            kind: "json_schema",
+            json_schema: JsonSchema {
+                name: chat.schema_name,
+                strict: false,
+                schema: chat.schema,
+            },
+        },
+        provider: ProviderPreferences {
+            require_parameters: true,
+        },
+    };
+    let response: ChatResponse = send_json(
+        "openrouter",
+        client
+            .post(CHAT_URL)
+            .bearer_auth(api_key.expose_secret())
+            .json(&body),
+    )
+    .await?;
+    Ok(response
+        .choices
+        .into_iter()
+        .next()
+        .context("OpenRouter returned no choices")?
+        .message
+        .content
+        .context("OpenRouter returned no message content")?)
 }
 
 pub(super) async fn models(client: &Client) -> Result<Vec<Model>> {

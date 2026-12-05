@@ -56,6 +56,30 @@ language, instructions, and generation options live under
 generation as detection, OCR, and inpainting. Provider connection settings are
 owned by `koharu-translator` under `[providers]`.
 
+Every page is translated with the earlier pages of the work as context. The
+processor reads them from the scene snapshot of the page, in project order and
+not in run order, so a page translated alone, resumed after a stop, or
+retranslated mid-book still sees what precedes it, and a line the user
+corrected is replayed as corrected. Only translations in the selected target
+language count. `context_chars` bounds what is replayed: every earlier line
+when they fit, otherwise the newest lines first and then the older lines that
+share rare character pairs (names, terms) with the page. The translator keeps
+no copy of these lines; it receives them in `TranslationRequest::context`.
+
+With `story_chars` above 0 the translation model also keeps the story of the work while
+it translates. After each request (one page, or the `batch_pages` pages translated together) it
+reads the pictures of the pages and the lines it has just translated, and returns the story
+updated: a summary of the work so far, and the cast with the words each character uses for
+themselves and for the others (`koharu_translator::Translator::update_story`). The next
+request is translated with the rendered story added to its instructions, and the story is kept
+under the last page of the request. What the model returns is merged, not taken: a pair of words of
+address that is known is never changed, a character is never dropped. The story is kept by the
+processor for the length of a run; a run that begins in the middle of the work, or one page
+translated alone, writes it first from the lines translated before. A failed update is logged and
+the next page is translated with the story as it was. Together with the earlier lines, this is
+how a page is translated with the work before it; the analysis of the work, which reads every
+page before the translation begins, is the other way, and the two can be used together.
+
 The translation processor delegates provider execution and local-model
 residency to `koharu_translator::Translator`, but the translator does not load
 or watch workflow configuration. Each result replaces the `Translation`

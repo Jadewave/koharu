@@ -7,7 +7,6 @@ mod execution;
 mod images;
 mod model_cell;
 mod pipeline;
-mod placement;
 mod progress;
 mod report;
 mod request;

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use anyhow::Context;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use image::DynamicImage;
 use koharu_ml::llm::{
     ChatMessage, ChatTemplateOptions, GenerationControl, GenerationOptions, Input, Llm, LoadOptions,
     MtmdOptions, TokenChunk, media_marker,
@@ -14,7 +16,7 @@ pub(crate) use catalog::{DEFAULT_MODEL, DEFAULT_QUANTIZATION};
 
 use crate::{
     Device, Error, GenerationConfig, GlossaryEntry, Language, Model, ModelSelection, Provider,
-    Quantization, Result, TranslationRequest, loop_guard, prompt,
+    Quantization, Result, TranslationRequest, loop_guard, prompt, remote::Chat,
 };
 
 /// How many times segments the model skipped (missing or duplicated IDs) are translated again.
@@ -167,11 +169,7 @@ impl LocalTranslator {
         reasoning: bool,
         options: &GenerationOptions,
     ) -> Result<(Vec<String>, Vec<usize>)> {
-        let images: Vec<_> = if request.page_images.is_empty() {
-            request.image.iter().cloned().collect()
-        } else {
-            request.page_images.clone()
-        };
+        let images = request.images();
         let (prompt, shared_prefix) = self.render_prompt(request, reasoning)?;
         let schema = prompt::request_schema(request);
         let llm = Arc::clone(&self.llm);
@@ -241,6 +239,60 @@ impl LocalTranslator {
             &output.text,
             &request.segments,
         )?)
+    }
+
+    /// Answers a request for JSON on this machine (the analysis of the work). The pictures of
+    /// the request are decoded from their data URLs and read through the projector of the model.
+    /// The caller sends pictures only when `GenerationConfig::vision` is set, which a model
+    /// without a projector never has (see `GenerationConfig::for_model`).
+    pub(crate) async fn chat_json(
+        &self,
+        chat: Chat,
+        generation: GenerationConfig,
+    ) -> Result<String> {
+        let images = chat
+            .images
+            .iter()
+            .map(|url| decode_data_url(url))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let reasoning = generation.reasoning.unwrap_or(false) && self.descriptor.reasoning;
+        let options = self.descriptor.generation.options(generation);
+        let payload = if images.is_empty() {
+            chat.user
+        } else {
+            let markers = vec![media_marker(); images.len()].join("\n");
+            format!("{markers}\n{}", chat.user)
+        };
+        let prompt = self
+            .llm
+            .render_chat_prompt_with_options(
+                &[ChatMessage::system(chat.system), ChatMessage::user(payload)],
+                ChatTemplateOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: reasoning,
+                },
+            )
+            .context("failed to render local analysis prompt")?;
+        let schema = chat.schema;
+        let llm = Arc::clone(&self.llm);
+        let output = tokio_rayon::spawn(move || {
+            let mut input = Input::new(&prompt);
+            for image in &images {
+                input = input.with_image(image);
+            }
+            llm.inference_with_json_schema_callback(&input, &options, &schema, stop_on_loop)
+        })
+        .await?;
+        tracing::info!(
+            prompt_tokens = output.prompt_tokens,
+            prompt_secs = output.prompt_duration.as_secs_f32(),
+            generated_tokens = output.generated_tokens,
+            generation_secs = output.generation_duration.as_secs_f32(),
+            finish = ?output.finish_reason,
+            reasoning,
+            "local analysis finished"
+        );
+        Ok(output.text)
     }
 
     /// Asks the model for the glossary entries of one page, from its source lines. Text only,
@@ -342,10 +394,7 @@ impl LocalTranslator {
         reasoning: bool,
     ) -> Result<(String, usize)> {
         let (system, payload) = prompt::prompts(request)?;
-        let images = request
-            .page_images
-            .len()
-            .max(usize::from(request.image.is_some()));
+        let images = request.images().len();
         let payload = if images > 0 {
             let markers = vec![media_marker(); images].join("\n");
             format!("{markers}\n{payload}")
@@ -368,6 +417,17 @@ impl LocalTranslator {
             .map_or(0, |start| start + stable.len());
         Ok((prompt, shared_prefix))
     }
+}
+
+/// The picture of a data URL (`data:image/webp;base64,...`).
+fn decode_data_url(url: &str) -> anyhow::Result<DynamicImage> {
+    let (_, data) = url
+        .split_once(";base64,")
+        .context("the picture is not a base64 data URL")?;
+    let bytes = STANDARD
+        .decode(data)
+        .context("the picture is not valid base64")?;
+    image::load_from_memory(&bytes).context("failed to decode the picture")
 }
 
 pub(crate) fn models() -> Vec<Model> {

@@ -24,10 +24,7 @@ pub(crate) fn draw(
 ) {
     let passes: &[bool] = if strokes { &[true, false] } else { &[false] };
     for &stroking in passes {
-        let resolved = &layout.resolved;
-        let runs = (resolved.runs.iter())
-            .chain(&resolved.ruby)
-            .chain(&resolved.emphasis);
+        let runs = layout.resolved.runs.iter().chain(&layout.resolved.ruby);
         for (glyphs, run) in layout.runs.iter().zip(runs) {
             let (paint, width) = match (stroking, run.stroke) {
                 (true, Some((color, width))) => (color, width),

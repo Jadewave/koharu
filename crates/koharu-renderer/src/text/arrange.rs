@@ -7,13 +7,12 @@ use std::ops::Range;
 use anyhow::Result;
 use harfrust::Buffer;
 use crate::model::Align;
-use kurbo::{Affine, Rect, Vec2};
+use kurbo::{Affine, Rect};
 use unicode_bidi::{BidiInfo, Level};
 
 use super::{
     ResolvedText, TextRun,
     breaks::{Break, Segment},
-    emphasis::{self, ShapedMark},
     fit::{Placed, PlacedLine},
     itemize::{Orientation, Run},
     lettering::{LineMap, PlacedGlyph},
@@ -28,8 +27,7 @@ use crate::fonts::Font;
 /// A text's glyphs positioned in its own coordinates, with what laying it
 /// out resolved.
 pub(crate) struct TextLayout {
-    /// One for each of `resolved.runs`, then of `resolved.ruby`, and then of
-    /// `resolved.emphasis`, in order.
+    /// One for each of `resolved.runs` and then of `resolved.ruby`, in order.
     pub runs: Vec<GlyphRun>,
     /// Where each line's characters lie, for typing into it.
     pub lines: Vec<LineMap>,
@@ -45,25 +43,21 @@ pub(crate) struct GlyphRun {
     /// Its glyphs are turned a quarter clockwise around their origins, as
     /// vertical text sets Latin.
     pub sideways: bool,
-    /// How much its glyphs narrow, as a tate-chu-yoko cell's do; 1 for none.
-    pub squeeze: f32,
 }
 
 impl GlyphRun {
-    /// What each glyph draws through, around its origin with y down: a
-    /// squeeze, then a faux italic's lean, and then a sideways glyph's
-    /// quarter turn clockwise on the page, which maps (x, y) to (-y, x).
+    /// What each glyph draws through, around its origin with y down: a faux
+    /// italic's lean, and then a sideways glyph's quarter turn clockwise on
+    /// the page, which maps (x, y) to (-y, x).
     pub(crate) fn turn(&self) -> Option<Affine> {
         let lean = f64::from(self.font.lean());
-        [
-            (self.squeeze != 1.0).then(|| Affine::scale_non_uniform(f64::from(self.squeeze), 1.0)),
-            (lean != 0.0).then(|| Affine::skew(-lean, 0.0)),
-            self.sideways
-                .then(|| Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0])),
-        ]
-        .into_iter()
-        .flatten()
-        .reduce(|first, then| then * first)
+        let skew = (lean != 0.0).then(|| Affine::skew(-lean, 0.0));
+        match self.sideways {
+            true => Some(
+                Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]) * skew.unwrap_or(Affine::IDENTITY),
+            ),
+            false => skew,
+        }
     }
 
     /// Where its glyphs ink at `size`, each through its turn.
@@ -78,9 +72,9 @@ impl GlyphRun {
 }
 
 /// A glyph as positioned: what groups it into a run, its run's span, font,
-/// whether it's turned sideways, and its squeeze; the glyph; and the text
-/// offset of its cluster.
-type Positioned = ((usize, usize, bool, f32), crate::model::Glyph, usize);
+/// and whether it's turned sideways; the glyph; and the text offset of its
+/// cluster.
+type Positioned = ((usize, usize, bool), crate::model::Glyph, usize);
 
 /// A run as one line holds it, with its glyphs there.
 type Piece<'a> = (&'a Run, Vec<Glyph>);
@@ -103,7 +97,6 @@ pub(super) fn arrange(
     let mut lines = Vec::new();
     let mut line_boxes = Vec::new();
     let (mut ruby_runs, mut ruby_text_runs) = (Vec::new(), Vec::new());
-    let (mut mark_runs, mut mark_text_runs) = (Vec::new(), Vec::new());
     for line in &placed.lines {
         let Some(last) = line.segments.end.checked_sub(1).map(|at| &segments[at]) else {
             continue;
@@ -146,19 +139,6 @@ pub(super) fn arrange(
             }));
             boxes.push(line_box(styled, &line, used));
         }
-        for mark in &shaped.marks {
-            let (glyphs, marked, inks) = beside(shaped, mark, line, &text, &clusters, scale);
-            let Some(marked) = marked else {
-                continue;
-            };
-            let (runs, text_runs) = runs(&mark.text, &glyphs, scale);
-            mark_runs.extend(runs);
-            mark_text_runs.extend(text_runs.into_iter().map(|run| TextRun {
-                range: utf16(&styled.text, marked.start)..utf16(&styled.text, marked.end),
-                ..run
-            }));
-            boxes.extend(inks);
-        }
         bounds = boxes
             .into_iter()
             .chain(bounds)
@@ -174,11 +154,7 @@ pub(super) fn arrange(
 
     let (mut runs, text_runs) = runs(shaped, &glyphs, scale);
     runs.extend(ruby_runs);
-    runs.extend(mark_runs);
-    let drawn = || {
-        let text_runs = text_runs.iter().chain(&ruby_text_runs);
-        runs.iter().zip(text_runs.chain(&mark_text_runs))
-    };
+    let drawn = || runs.iter().zip(text_runs.iter().chain(&ruby_text_runs));
     // A faux italic leans past its line's box, and a faux bold and a stroke
     // grow past both.
     let bounds = drawn()
@@ -198,7 +174,6 @@ pub(super) fn arrange(
         resolved: ResolvedText {
             runs: text_runs,
             ruby: ruby_text_runs,
-            emphasis: mark_text_runs,
             frame: placed.frame,
             scale,
             lines: line_boxes
@@ -241,7 +216,6 @@ fn line_box(styled: &Styled, line: &PlacedLine, used: f32) -> Rect {
 fn uncovered(shaped: &ShapedText) -> Vec<char> {
     let mut uncovered = shaped.uncovered.clone();
     uncovered.extend(shaped.ruby.iter().flat_map(|ruby| &ruby.text.uncovered));
-    uncovered.extend(shaped.marks.iter().flat_map(|mark| &mark.text.uncovered));
     uncovered.sort_unstable();
     uncovered.dedup();
     uncovered
@@ -276,88 +250,11 @@ fn over<'a>(
                 top: top + pitch * 0.5 - shaped.ruby.rise() * scale,
                 pitch: shaped.ruby.size() * scale,
                 lead: 0.0,
-                trail: 0.0,
                 last: true,
             };
             Some((shaped, line))
         })
         .collect()
-}
-
-/// `mark`'s glyphs beside each character it marks that a line's `text`
-/// starts, as CSS centres a mark on its character: its ink centred along the
-/// line on the character's glyphs in `clusters`, and across it on an em box
-/// of its own past the character's, or past its ruby, on the side its text's
-/// language sets marks; with the characters it marks there, and its inks.
-fn beside(
-    shaped: &ShapedText,
-    mark: &ShapedMark,
-    line: &PlacedLine,
-    text: &Range<usize>,
-    clusters: &[PlacedGlyph],
-    scale: f32,
-) -> (Vec<Positioned>, Option<Range<usize>>, Vec<Rect>) {
-    let styled = shaped.styled;
-    let size = mark.size() * scale;
-    // The mark's glyphs as a row from the origin, and where they ink.
-    let mut row = Vec::new();
-    let mut ink: Option<Rect> = None;
-    let mut pen = 0.0;
-    for run in &mark.text.runs {
-        let font = mark.text.font(run);
-        for glyph in mark.text.glyphs(run) {
-            let (x, y) = (pen + glyph.x_offset * scale, -glyph.y_offset * scale);
-            if let Some(drawn) = font.ink(glyph.id, size) {
-                let (x, y) = (f64::from(x), f64::from(y));
-                let drawn = Rect::new(x + drawn.x0, y - drawn.y1, x + drawn.x1, y - drawn.y0);
-                ink = Some(ink.map_or(drawn, |ink| ink.union(drawn)));
-            }
-            let key = (run.span, run.font, false, 1.0);
-            row.push((key, crate::model::Glyph { id: glyph.id, x, y }));
-            pen += glyph.advance * scale;
-        }
-    }
-    let (mut glyphs, mut marked, mut inks) = (Vec::new(), None, Vec::new());
-    let Some(ink) = ink else {
-        return (glyphs, marked, inks);
-    };
-    let (top, pitch) = line.letters();
-    let middle = top + pitch * 0.5;
-    for base in mark.bases.iter().filter(|base| text.contains(&base.start)) {
-        let Some(along) = clusters
-            .iter()
-            .filter(|(at, ..)| base.contains(at))
-            .map(|(_, along, _)| along.clone())
-            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
-        else {
-            continue;
-        };
-        let away = mark.near(styled, base) * scale + size * 0.5;
-        let across = match emphasis::under(styled) {
-            true => middle + away,
-            false => middle - away,
-        };
-        let along = (along.start + along.end) * 0.5;
-        // A column's block axis runs right to left, its lines down.
-        let centre = match styled.vertical {
-            true => (-across, along),
-            false => (along, across),
-        };
-        let shift = Vec2::new(f64::from(centre.0), f64::from(centre.1)) - ink.center().to_vec2();
-        glyphs.extend(row.iter().map(|(key, glyph)| {
-            let at = crate::model::Glyph {
-                x: glyph.x + shift.x as f32,
-                y: glyph.y + shift.y as f32,
-                ..*glyph
-            };
-            (*key, at, 0)
-        }));
-        inks.push(ink + shift);
-        marked = Some(marked.map_or(base.clone(), |marked: Range<usize>| {
-            marked.start.min(base.start)..marked.end.max(base.end)
-        }));
-    }
-    (glyphs, marked, inks)
 }
 
 /// A ruby's glyphs positioned in its `line`, and its length.
@@ -523,38 +420,29 @@ fn position(
         let mut push = |x: f32, y: f32, glyph: &Glyph| {
             let id = glyph.id;
             let drawn = crate::model::Glyph { id, x, y };
-            let key = (run.span, run.font, sideways, run.squeeze);
-            glyphs.push((key, drawn, glyph.cluster));
+            glyphs.push(((run.span, run.font, sideways), drawn, glyph.cluster));
         };
         if run.orientation == Orientation::TateChuYoko {
             // An upright group shares one cell, its glyphs side by side
-            // across the column, narrowed to fit it.
-            let across_scale = scale * run.squeeze;
-            let width: f32 = piece.iter().map(|g| g.advance * across_scale).sum();
+            // across the column.
+            let width: f32 = piece.iter().map(|g| g.advance * scale).sum();
             let mut across = -width * 0.5;
             let cell_start = pen + run.space.0 * scale;
             let cell_baseline = cell_start + (size - (ascent + descent)) * 0.5 + ascent;
             let end = pen + shaped.cell(run) * scale;
             for glyph in &piece {
-                let x = -block_center + across + glyph.x_offset * across_scale - centre * lean;
+                let x = -block_center + across + glyph.x_offset * scale - centre * lean;
                 push(x, cell_baseline - glyph.y_offset * scale, glyph);
                 placed(glyph.cluster, pen..end);
-                across += glyph.advance * across_scale;
+                across += glyph.advance * scale;
             }
             pen = end;
             continue;
         }
         // A sideways run's baseline runs down the column, as far left of its
-        // centre line as its em box's centre is above the baseline, which
-        // centres the box across the column as an upright glyph's is.
-        let sideways_baseline = -block_center - font.em_centre(size);
-        // A bracket turned in a run of no letter or digit stands among upright
-        // characters for its vertical form, which centres on the column; a
-        // Latin bracket inks where its letters would, off the em box's centre.
-        let alone = sideways
-            && !styled.text[run.range.clone()]
-                .chars()
-                .any(char::is_alphanumeric);
+        // centre line as halfway between the ascent and descent is above the
+        // baseline, which centres the run across the column.
+        let sideways_baseline = -block_center - centre;
         for glyph in &piece {
             if glyph.cluster >= hang {
                 continue;
@@ -564,11 +452,9 @@ fn position(
             // ink, whichever way it stands, as JLREQ centres `！`, `？`, `…`,
             // and dashes; its font centres its em box, which a Western `…`
             // or a Chinese `！` inks off the middle of.
-            let ink = (vertical
-                && (centred(&styled.text, glyph.cluster, styled.chinese)
-                    || alone && bracket(&styled.text, glyph.cluster)))
-            .then(|| font.ink(glyph.id, size))
-            .flatten();
+            let ink = (vertical && centred(&styled.text, glyph.cluster, styled.chinese))
+                .then(|| font.ink(glyph.id, size))
+                .flatten();
             // Chinese centres a stop along its cell too, which its font's
             // vertical form sets in the corner.
             let middle = styled.chinese && stop(&styled.text, glyph.cluster);
@@ -669,7 +555,7 @@ fn runs(shaped: &ShapedText, glyphs: &[Positioned], scale: f32) -> (Vec<GlyphRun
     let mut glyph_runs = Vec::new();
     let mut text_runs = Vec::new();
     for run in glyphs.chunk_by(|a, b| a.0 == b.0) {
-        let (span, font, sideways, squeeze) = run[0].0;
+        let (span, font, sideways) = run[0].0;
         let span = &styled.spans[span];
         let font = &span.fonts[font];
         let clusters = run.iter().map(|glyph| glyph.2);
@@ -688,7 +574,6 @@ fn runs(shaped: &ShapedText, glyphs: &[Positioned], scale: f32) -> (Vec<GlyphRun
             font: font.clone(),
             glyphs: run.iter().map(|glyph| glyph.1).collect(),
             sideways,
-            squeeze,
         });
     }
     (glyph_runs, text_runs)
@@ -698,9 +583,7 @@ fn runs(shaped: &ShapedText, glyphs: &[Positioned], scale: f32) -> (Vec<GlyphRun
 /// line, as JLREQ's hyphens (cl-03), dividing punctuation (cl-04), middle
 /// dots (cl-05), and inseparable characters (cl-08) do, and as CLREQ sets
 /// Chinese's interpunct, midline ellipsis, and connector; in `chinese`, its
-/// stops too; and a run of full stops, an ellipsis typed as periods, which
-/// translations and OCR give and a sideways run had set on its baseline, left
-/// of the centre line.
+/// stops too.
 ///
 /// Deliberately left out: cl-08's vertical kana repeat marks, whose halves
 /// join only as their font draws them; ASCII `:`, `;`, and `~`, which JLREQ
@@ -709,10 +592,7 @@ fn runs(shaped: &ShapedText, glyphs: &[Positioned], scale: f32) -> (Vec<GlyphRun
 /// fonts' vertical forms in the column's top right corner. ASCII `!` and `?`
 /// count as cl-04, since vertical text sets them upright and full width.
 fn centred(text: &str, offset: usize, chinese: bool) -> bool {
-    let periods = text[offset..].starts_with('.')
-        && (text[offset + 1..].starts_with('.') || text[..offset].ends_with('.'));
     (chinese && stop(text, offset))
-        || periods
         || text[offset..].chars().next().is_some_and(|ch| {
             matches!(
                 ch,
@@ -772,16 +652,6 @@ fn opening_space(shaped: &ShapedText, pieces: &[Piece<'_>], scale: f32, head: us
     }
 }
 
-/// Whether the character at `offset` is a Latin parenthesis, square bracket,
-/// or brace, which JLREQ counts with the brackets (cl-01 and cl-02) and
-/// Unicode turns sideways in vertical text.
-fn bracket(text: &str, offset: usize) -> bool {
-    matches!(
-        text[offset..].chars().next(),
-        Some('(' | ')' | '[' | ']' | '{' | '}')
-    )
-}
-
 /// Whether the character at `offset` is a full stop (cl-06) or a comma
 /// (cl-07), which Chinese sets in the middle of its cell, as CLREQ describes
 /// Taiwan and Hong Kong setting every stop mark.
@@ -837,17 +707,14 @@ mod tests {
                 size: 16.0,
                 fill: crate::model::Color::BLACK,
                 stroke: None,
-                orientation: crate::model::Orientation::Mixed,
             }],
             vertical: false,
             align: Align::Start,
             line_height: 1.2,
             hyphenation: None,
             chinese: false,
-            vietnamese: false,
             frame: Frame::Point,
             ruby: Vec::new(),
-            marks: Vec::new(),
         }
     }
 
@@ -898,7 +765,6 @@ mod tests {
             top: 0.0,
             pitch: 20.0,
             lead: 0.0,
-            trail: 0.0,
             last: true,
         };
         let pieces = line_runs(&shaped, &mut Buffer::new(), english..text.len())?;
@@ -944,49 +810,11 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_bracket_turned_between_upright_characters_centres_its_ink() -> Result<()> {
-        let font = [
-            "Malgun Gothic",
-            "Apple SD Gothic Neo",
-            "Noto Sans CJK KR",
-            "Yu Gothic",
-            "Noto Sans CJK SC",
-        ]
-        .into_iter()
-        .find_map(|family| Library::new().family(family).ok())
-        .expect("an installed CJK font");
-        let text = crate::model::Text {
-            content: "(금)에".into(),
-            direction: crate::model::Direction::Vertical,
-            ..crate::model::Text::default()
-        };
-        let layout = crate::text::layout(&text, |_, _| Ok(vec![font.clone()]))?.expect("a layout");
-        let centre = layout.resolved.baseline;
-        let mut brackets = 0;
-        for (glyphs, run) in layout.runs.iter().zip(&layout.resolved.runs) {
-            if !glyphs.sideways {
-                continue;
-            }
-            for glyph in &glyphs.glyphs {
-                let ink = glyphs
-                    .font
-                    .ink(glyph.id, run.size)
-                    .expect("a bracket has ink");
-                let across = glyph.x + (ink.y0 + ink.y1) as f32 * 0.5;
-                assert!((across - centre).abs() < 0.01, "{across} against {centre}");
-                brackets += 1;
-            }
-        }
-        assert_eq!(brackets, 2);
-        Ok(())
-    }
-
-    /// Where each glyph of `content` in `language`, set vertically in CC
-    /// Wild Words and Adobe 黑体 Std, inks on the page, from the top; and the
+    /// Where each glyph of `content` in `language`, set vertically in the
+    /// renderer's default fonts, inks on the page, from the top; and the
     /// layout.
     fn inks(content: &str, language: &str) -> Result<(Vec<Rect>, TextLayout)> {
-        let families = ["CCWildWords", "Adobe 黑体 Std"].map(String::from);
+        let families = crate::TypesettingConfig::default().font_families;
         let text = crate::model::Text {
             content: content.into(),
             direction: crate::model::Direction::Vertical,
@@ -1077,69 +905,6 @@ mod tests {
     }
 
     #[test]
-    fn upright_latin_stands_in_a_japanese_face() -> Result<()> {
-        // These faces' `vrt2` swaps proportional Latin for glyphs already
-        // turned a quarter, which stood an upright T on its side.
-        let font = [
-            "Yu Gothic",
-            "MS Gothic",
-            "Noto Sans CJK JP",
-            "Hiragino Sans",
-        ]
-        .into_iter()
-        .find_map(|family| Library::new().family(family).ok())
-        .expect("an installed Japanese font");
-        let text = crate::model::Text {
-            content: "T".into(),
-            direction: crate::model::Direction::Vertical,
-            style: crate::model::TextStyle {
-                chars: crate::model::CharStyle {
-                    orientation: Some(crate::model::Orientation::Upright),
-                    ..crate::model::CharStyle::default()
-                },
-                ..crate::model::TextStyle::default()
-            },
-            ..crate::model::Text::default()
-        };
-        let layout = crate::text::layout(&text, |_, _| Ok(vec![font.clone()]))?.expect("a layout");
-        let (run, size) = (&layout.runs[0], layout.resolved.runs[0].size);
-        assert!(!run.sideways);
-        let ink = run.ink(size).next().expect("ink");
-        assert!(ink.height() > ink.width(), "{ink:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn a_tate_chu_yoko_cell_wider_than_an_em_narrows_into_it() -> Result<()> {
-        let font = styled("").spans[0].fonts[0].clone();
-        let text = crate::model::Text {
-            content: "100%".into(),
-            direction: crate::model::Direction::Vertical,
-            style: crate::model::TextStyle {
-                chars: crate::model::CharStyle {
-                    orientation: Some(crate::model::Orientation::TateChuYoko),
-                    ..crate::model::CharStyle::default()
-                },
-                ..crate::model::TextStyle::default()
-            },
-            ..crate::model::Text::default()
-        };
-        let layout = crate::text::layout(&text, |_, _| Ok(vec![font.clone()]))?.expect("a layout");
-        let (run, size) = (&layout.runs[0], layout.resolved.runs[0].size);
-        assert!(run.squeeze < 1.0, "{}", run.squeeze);
-        let ink = run
-            .ink(size)
-            .reduce(|ink, other| ink.union(other))
-            .expect("ink");
-        assert!(
-            ink.width() <= f64::from(size),
-            "{} against {size}",
-            ink.width()
-        );
-        Ok(())
-    }
-
-    #[test]
     fn sideways_latin_runs_down_its_column_centred_across_it() -> Result<()> {
         let font = styled("").spans[0].fonts[0].clone();
         let text = crate::model::Text {
@@ -1154,10 +919,11 @@ mod tests {
             panic!("two glyphs");
         };
         // Down the column, its baseline left of the column's centre line by
-        // as far as its em box's centre is above it.
+        // half of what the ascent passes the descent.
         assert!(v.y > a.y && a.x == v.x);
+        let (ascent, descent) = font.extent(24.0);
         let centre = layout.resolved.baseline;
-        assert!((a.x - (centre - font.em_centre(24.0))).abs() < 1e-3);
+        assert!((a.x - (centre - (ascent - descent) * 0.5)).abs() < 1e-3);
         Ok(())
     }
 }

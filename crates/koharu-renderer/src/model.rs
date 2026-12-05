@@ -187,60 +187,6 @@ pub struct CharStyle {
     pub fill: Option<Rgba>,
     pub stroke: Option<Rgba>,
     pub stroke_width: Option<f64>,
-    /// How the characters stand in a vertical column.
-    pub orientation: Option<Orientation>,
-    /// The mark set beside each character.
-    pub emphasis: Option<Emphasis>,
-}
-
-/// How characters stand in a vertical column: `Mixed` turns Latin letters and digits sideways and
-/// stands the rest upright, short numbers and `!?` runs in one cell; `Upright` stands every
-/// character one under another; `Sideways` turns them all a quarter clockwise, as one line; and
-/// `TateChuYoko` sets them side by side in one upright cell.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Orientation {
-    #[default]
-    Mixed,
-    Upright,
-    Sideways,
-    TateChuYoko,
-}
-
-/// An emphasis mark, CSS's `text-emphasis-style` shapes, each filled or open.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Emphasis {
-    #[default]
-    None,
-    Dot,
-    OpenDot,
-    Circle,
-    OpenCircle,
-    DoubleCircle,
-    OpenDoubleCircle,
-    Triangle,
-    OpenTriangle,
-    Sesame,
-    OpenSesame,
-}
-
-impl Emphasis {
-    /// The character its mark is, as CSS names each; `None` for none.
-    #[must_use]
-    pub fn mark(self) -> Option<char> {
-        Some(match self {
-            Self::None => return None,
-            Self::Dot => '•',
-            Self::OpenDot => '◦',
-            Self::Circle => '●',
-            Self::OpenCircle => '○',
-            Self::DoubleCircle => '◉',
-            Self::OpenDoubleCircle => '◎',
-            Self::Triangle => '▲',
-            Self::OpenTriangle => '△',
-            Self::Sesame => '﹅',
-            Self::OpenSesame => '﹆',
-        })
-    }
 }
 
 impl CharStyle {
@@ -255,8 +201,6 @@ impl CharStyle {
             fill: self.fill.or(base.fill),
             stroke: self.stroke.or(base.stroke),
             stroke_width: self.stroke_width.or(base.stroke_width),
-            orientation: self.orientation.or(base.orientation),
-            emphasis: self.emphasis.or(base.emphasis),
         }
     }
 }
@@ -393,33 +337,6 @@ pub struct Text {
     pub direction: Direction,
     /// A BCP 47 tag; `und` when undetermined.
     pub language: LanguageIdentifier,
-    /// Where the frame's own coordinates lie on the page.
-    pub transform: kurbo::Affine,
-}
-
-impl Text {
-    /// Where its frame lies on the page, its transform applied; `None` for point text.
-    #[must_use]
-    pub fn bounds(&self) -> Option<kurbo::Rect> {
-        use kurbo::Shape as _;
-        let rect = match &self.frame {
-            Frame::Point => return None,
-            Frame::Box { bounds, .. } => kurbo::Rect::from(*bounds),
-            Frame::Path { path, .. } => BezPath::from(path).bounding_box(),
-        };
-        Some(self.transform.transform_rect_bbox(rect))
-    }
-
-    /// Its place and style without its words or their language: what a translation starts as,
-    /// from its source, so new lettering lies where the original did.
-    #[must_use]
-    pub fn blank(&self) -> Self {
-        Self {
-            content: RichText::default(),
-            language: LanguageIdentifier::UNKNOWN,
-            ..self.clone()
-        }
-    }
 }
 
 /// Empty point text in an undetermined language.
@@ -431,7 +348,6 @@ impl Default for Text {
             frame: Frame::default(),
             direction: Direction::default(),
             language: LanguageIdentifier::UNKNOWN,
-            transform: kurbo::Affine::IDENTITY,
         }
     }
 }

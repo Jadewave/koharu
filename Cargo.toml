@@ -57,9 +57,7 @@ backon = { version = "1.6.0", default-features = false, features = ["std", "toki
 imageproc = "0.27.0"
 kurbo = "0.13.1"
 quick_cache = "0.7.0"
-icu_locale = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 icu_locale_core = { version = "2.4.0", features = ["alloc"] }
-pyvi = { git = "https://github.com/koharu-rs/pyvi", rev = "37f5c15eb69f14ddae55378278b53b31bbe93ebc" }
 serde_path_to_error = "0.1.20"
 ab_glyph = "0.2.32"
 clap = { version = "4.6.6", features = ["derive"] }
@@ -131,7 +129,7 @@ harfrust = "0.16.0"
 hypher = "0.1.8"
 icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 icu_properties = "2.3.0"
-icu_segmenter = { version = "2.4.0", features = ["compiled_data", "unstable"] }
+icu_segmenter = "2.4.0"
 jieba-rs = "0.11.0"
 fontique = "0.13.0"
 pollster = "1.0.1"

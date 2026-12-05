@@ -1,9 +1,8 @@
-pub(crate) mod clean;
+mod clean;
 mod detection;
 mod detection_highres;
 mod inpainting;
 mod ocr;
-mod place;
 mod text_mask;
 mod translation;
 
@@ -305,49 +304,4 @@ mod tests {
         let changed_source = base.preview([&changed_source]).unwrap();
         assert!(text_patch.rebase_on(&changed_source).is_err());
     }
-}
-
-/// The role of a text region's own mask: its lettering's glyphs, grown, over the rectangle of the
-/// page they cover, whose corner is in the asset's `x` and `y` attributes.
-pub(super) const BLOCK_MASK: &str = "block-mask";
-
-/// A text region's own mask.
-pub(super) struct BlockMask {
-    pub(super) region: koharu_scene::EntityId,
-    pub(super) rect: clean::Rect,
-    pub(super) mask: image::GrayImage,
-}
-
-/// Every text region's own mask on the page; a region without one, such as one a person drew, has
-/// none.
-pub(super) async fn block_masks(input: &StageInput) -> Result<Vec<BlockMask>> {
-    let mut masks = Vec::new();
-    for entity in input.scene.descendants(input.page)? {
-        let region = entity.id();
-        let Some(asset) = input
-            .scene
-            .asset(region, &koharu_scene::AssetRole::new(BLOCK_MASK)?)?
-        else {
-            continue;
-        };
-        let corner = |key: &str| asset.metadata.attributes.get(key)?.parse::<i32>().ok();
-        let (Some(x), Some(y)) = (corner("x"), corner("y")) else {
-            continue;
-        };
-        let Some(image) = input.images.get(&input.scene, region, BLOCK_MASK).await? else {
-            continue;
-        };
-        let mask = image.to_luma8();
-        masks.push(BlockMask {
-            region,
-            rect: clean::Rect {
-                x,
-                y,
-                width: mask.width(),
-                height: mask.height(),
-            },
-            mask,
-        });
-    }
-    Ok(masks)
 }

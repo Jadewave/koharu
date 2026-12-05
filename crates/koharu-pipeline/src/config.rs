@@ -33,7 +33,7 @@ impl Default for PipelineFile {
     fn default() -> Self {
         Self {
             detection: ModelSelection {
-                model: "koharu-layout-highres".to_owned(),
+                model: "koharu-layout-rfdetr-seg-2xl".to_owned(),
             },
             ocr: ModelSelection {
                 model: "paddleocr-vl-1.6".to_owned(),
@@ -195,7 +195,32 @@ impl Default for PipelineConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 pub struct TranslationConfig {
     pub model: koharu_translator::ModelSelection,
+    /// The sampling, reasoning and vision settings of `model`.
     pub generation: GenerationConfig,
+    /// The model that reads the pages and tells `model` who speaks to whom before it translates.
+    /// None: no analysis, and `model` alone reads each page with `generation` (its vision and
+    /// reasoning switches).
+    pub analysis: Option<koharu_translator::AnalysisSelection>,
+    /// How many consecutive pages `model` translates in one request when it sees the pages: each
+    /// page goes as an image whose outlines carry the numbers of its OCR lines, and the lines of
+    /// all the pages follow in the text. 1 is a page at a time.
+    pub batch_pages: usize,
+    /// The most OCR lines a request of several pages carries: no page is added to the request
+    /// once its lines would pass this, which keeps the answer within the output limit. A single
+    /// page is always translated whole.
+    pub max_segments: usize,
+    /// The most characters of earlier translated pages replayed to `model` with each page, so
+    /// that names, terms and the way people speak stay the same through the work. Every earlier
+    /// page goes when they fit; when they do not, the latest lines go first and the rest of the
+    /// budget is spent on older lines that share names or words with the page. 0 sends none.
+    pub context_chars: usize,
+    /// The most characters the running story of the work may take in the prompt of every
+    /// request. With it, `model` itself keeps the story while it translates: after each request
+    /// (the `batch_pages` pages translated together) it reads their pictures and the lines it
+    /// translated and updates a summary of the work and the cast with the words each character
+    /// uses for themselves and for the others, and the next request is translated with it. One
+    /// more request per translation request. 0 turns it off.
+    pub story_chars: usize,
     #[specta(type = String)]
     pub target_language: Language,
     pub instructions: Option<String>,
@@ -206,6 +231,11 @@ impl Default for TranslationConfig {
         Self {
             model: koharu_translator::ModelSelection::default(),
             generation: GenerationConfig::default(),
+            analysis: None,
+            batch_pages: 1,
+            max_segments: 40,
+            context_chars: 12_000,
+            story_chars: 0,
             target_language: Language::English,
             instructions: None,
         }
@@ -338,7 +368,7 @@ mod tests {
 
         assert!(matches!(
             config.detection,
-            DetectionModel::KoharuLayoutHighres(_)
+            DetectionModel::KoharuLayoutRFDetrSeg2XL(_)
         ));
         assert!(matches!(config.ocr, OcrModel::PaddleOcrVl1_6));
         assert!(matches!(config.inpainting, InpaintingModel::LaMa {}));

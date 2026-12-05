@@ -1,20 +1,19 @@
 //! A font: one face as a variable-font instance, with its character map,
 //! metrics, HarfRust font and shape plans, and variation coordinates.
 
-use std::{collections::HashMap, fmt, ops::Range, sync::Arc};
+use std::{fmt, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use fontique::{CharmapIndex, QueryFont, Synthesis};
 use harfrust::{
     Buffer, Direction, Feature, Language, Script, ShapeOptions, ShapePlan, ShaperFont, Tag,
-    font::{Blob, Variation},
+    font::Variation,
 };
 use icu_properties::{CodePointSetData, props::DefaultIgnorableCodePoint};
 use skrifa::{
     GlyphId, MetadataProvider,
     instance::{LocationRef, NormalizedCoord, Size},
     outline::{DrawSettings, OutlinePen},
-    raw::TableProvider,
     string::StringId,
 };
 use smallvec::SmallVec;
@@ -48,11 +47,6 @@ pub(crate) struct Font {
     /// instance.
     ascent: f32,
     descent: f32,
-    /// How far above the baseline the centre of the ideographic em box is,
-    /// in font units: OpenType has a CJK face for vertical text set the box
-    /// as its typo ascender and descender, which a face's ascent and descent,
-    /// spaced for lines, can lie far outside.
-    em_centre: f32,
 }
 
 /// What HarfRust's `ShapePlanKey::matches` compares but the font's own
@@ -66,15 +60,6 @@ struct PlanKey {
     script: Option<Script>,
     language: Option<Language>,
     features: SmallVec<[(Tag, u32, bool); 2]>,
-}
-
-/// A table of a face: its range of the face's file.
-struct Table(Arc<dyn AsRef<[u8]> + Send + Sync>, Range<usize>);
-
-impl AsRef<[u8]> for Table {
-    fn as_ref(&self) -> &[u8] {
-        &(*self.0).as_ref()[self.1.clone()]
-    }
 }
 
 impl fmt::Debug for Font {
@@ -103,42 +88,13 @@ impl Font {
                 value: *value,
             })
             .collect::<Vec<_>>();
-        let face = skrifa::FontRef::from_index(found.blob.as_ref(), found.index)
-            .context("failed to create Skrifa font reference")?;
-        // Shaped with OpenType layout alone, as Photoshop and DirectWrite
-        // shape: a face's Apple `morx` or `mort` is left out. A Chinese face's
-        // one `morx` subtable, horizontal and on by default, swapped in the
-        // vertical forms of `…` and `《` in horizontal text.
-        let apple = [b"morx", b"mort"].map(skrifa::Tag::new);
-        let bytes = found.blob.clone().into_raw_parts().0;
-        let source: harfrust::font::Source =
-            match apple.iter().any(|tag| face.table_data(*tag).is_some()) {
-                false => bytes.into(),
-                true => {
-                    let tables: HashMap<Tag, Range<usize>> = (face.table_directory.table_records())
-                        .iter()
-                        .filter(|record| !apple.contains(&record.tag()))
-                        .map(|record| {
-                            let start = record.offset() as usize;
-                            let tag = Tag::new(&record.tag().into_bytes());
-                            (tag, start..start + record.length() as usize)
-                        })
-                        .collect();
-                    let table: Arc<dyn Fn(Tag) -> Option<Blob> + Send + Sync> =
-                        Arc::new(move |tag| {
-                            let range = tables.get(&tag)?.clone();
-                            let table: Arc<dyn AsRef<[u8]> + Send + Sync> =
-                                Arc::new(Table(bytes.clone(), range));
-                            Some(Blob::from(table))
-                        });
-                    table.into()
-                }
-            };
-        let shaper = harfrust::Font::new(source, found.index)
+        let shaper = harfrust::Font::new(found.blob.clone().into_raw_parts().0, found.index)
             .context("failed to create HarfRust font")?
             .instance_builder()
             .variations(&variations)
             .build();
+        let face = skrifa::FontRef::from_index(found.blob.as_ref(), found.index)
+            .context("failed to create Skrifa font reference")?;
         let location = face.axes().location(variations.iter().map(|variation| {
             (
                 skrifa::Tag::new(&variation.tag.into_bytes()),
@@ -150,15 +106,6 @@ impl Font {
         let metrics = face.metrics(Size::unscaled(), &location);
         ensure!(metrics.units_per_em > 0, "the font has no units per em");
         let post_script_name = post_script_name(&face).unwrap_or_else(|| family_name.clone());
-        let em_centre = face
-            .os2()
-            .ok()
-            .map(|os2| (os2.s_typo_ascender(), os2.s_typo_descender()))
-            .filter(|&typo| typo != (0, 0))
-            .map_or(metrics.ascent + metrics.descent, |(ascent, descent)| {
-                f32::from(ascent) + f32::from(descent)
-            })
-            * 0.5;
         Ok(Self {
             data: FontData::new(found.blob, found.index),
             family_name,
@@ -177,7 +124,6 @@ impl Font {
             units_per_em: f32::from(metrics.units_per_em),
             ascent: metrics.ascent,
             descent: -metrics.descent,
-            em_centre,
         })
     }
 
@@ -190,12 +136,6 @@ impl Font {
     pub(crate) fn extent(&self, size: f32) -> (f32, f32) {
         let scale = self.scale(size);
         (self.ascent * scale, self.descent * scale)
-    }
-
-    /// How far above the baseline the centre of the ideographic em box is
-    /// at `size`.
-    pub(crate) fn em_centre(&self, size: f32) -> f32 {
-        self.em_centre * self.scale(size)
     }
 
     /// How far a faux bold grows each side of a glyph at `size`: CC Wild
@@ -248,9 +188,7 @@ impl Font {
     }
 
     /// Whether the face sets `ch` in vertical text in a form of its own: its
-    /// `vert` feature, or Unicode's vertical presentation forms
-    /// without them, substitute another glyph for it, one that draws: a
-    /// Chinese face draws `︽` and `︾` as nothing.
+    /// `vert` or `vrt2` features substitute another glyph for it.
     pub(crate) fn has_vertical_form(&self, ch: char) -> bool {
         if let Some(known) = self.vertical_forms.get(&ch) {
             return known;
@@ -259,7 +197,10 @@ impl Font {
             .charmap
             .charmap(self.data.data.as_ref())
             .and_then(|charmap| charmap.map(ch));
-        let features = [Feature::new(Tag::new(b"vert"), 1, ..)];
+        let features = [
+            Feature::new(Tag::new(b"vert"), 1, ..),
+            Feature::new(Tag::new(b"vrt2"), 1, ..),
+        ];
         let mut buffer = Buffer::new();
         buffer.push_str(ch.encode_utf8(&mut [0; 4]));
         buffer.guess_segment_properties();
@@ -276,9 +217,10 @@ impl Font {
             ShapeOptions::new().plan(Some(&plan)).features(&features),
         );
         let vertical = shaped.is_ok()
-            && buffer.glyph_infos().first().is_some_and(|info| {
-                Some(info.glyph_id) != horizontal && self.ink(info.glyph_id, 1.0).is_some()
-            });
+            && buffer
+                .glyph_infos()
+                .first()
+                .is_some_and(|info| Some(info.glyph_id) != horizontal);
         self.vertical_forms.insert(ch, vertical);
         vertical
     }

@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use anyhow::Result;
 use icu_properties::{CodePointMapData, props::EastAsianWidth};
-use crate::model::{Align, Frame, Orientation as Set, RichText};
+use crate::model::{Align, Frame, RichText};
 
 use super::{
     itemize::{Orientation, Run},
@@ -62,11 +62,6 @@ pub(super) fn style(content: &RichText, styled: &Styled) -> Vec<Ruby> {
                 size: size * SIZE,
                 fill: first.fill,
                 stroke: first.stroke,
-                // A ruby stands as its base does, but never as one cell.
-                orientation: match first.orientation {
-                    Set::TateChuYoko => Set::Mixed,
-                    orientation => orientation,
-                },
             };
             let text = Styled {
                 text: ruby.to_owned(),
@@ -76,10 +71,8 @@ pub(super) fn style(content: &RichText, styled: &Styled) -> Vec<Ruby> {
                 line_height: 1.0,
                 hyphenation: None,
                 chinese: styled.chinese,
-                vietnamese: false,
                 frame: Frame::Point,
                 ruby: Vec::new(),
-                marks: Vec::new(),
             };
             Some(Ruby { base, text })
         })

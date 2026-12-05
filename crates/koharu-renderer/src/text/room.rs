@@ -97,11 +97,39 @@ pub(super) struct Outline {
     /// Each corner's block position, in order.
     corners: Vec<f64>,
     pub bounds: Rect,
+    /// How much of its margin the shape asks for, from `STRAIGHT` to 1: see `curvature`.
+    pub curvature: f32,
 }
+
+/// The share of the fit's margin a shape that fills its bounding box asks for: its straight
+/// sides leave no curve for the text to run into, so a narrow strip keeps nearly all its width.
+const STRAIGHT: f32 = 0.2;
+
+/// The share of its bounding box an ellipse fills, whose curved sides ask for the whole margin.
+const ELLIPSE_FILL: f64 = std::f64::consts::FRAC_PI_4;
 
 /// The spans inside an outline all along a band. A balloon has a span or two,
 /// so they stay off the heap.
 pub(super) type Spans = SmallVec<[(f64, f64); 4]>;
+
+/// How much of the margin an outline asks for: 1 for a shape as round as an ellipse or rounder,
+/// down to `STRAIGHT` for one that fills its bounding box. The margin keeps text off curved
+/// sides, where a line's room narrows; a shape with straight sides needs little of it, and a
+/// whole line height of margin on each side would take half of a narrow caption's width.
+fn curvature(edges: &[(Point, Point)], bounds: Rect) -> f32 {
+    let area = edges
+        .iter()
+        .map(|(a, b)| a.x * b.y - b.x * a.y)
+        .sum::<f64>()
+        .abs()
+        / 2.0;
+    let box_area = bounds.width() * bounds.height();
+    if box_area <= 0.0 {
+        return 1.0;
+    }
+    let empty = (1.0 - (area / box_area).clamp(0.0, 1.0)) / (1.0 - ELLIPSE_FILL);
+    (empty as f32).clamp(STRAIGHT, 1.0)
+}
 
 impl Outline {
     pub(super) fn new(path: &BezPath, vertical: bool) -> Self {
@@ -143,10 +171,12 @@ impl Outline {
         let mut corners: Vec<f64> = edges.iter().map(|(start, _)| start.y).collect();
         corners.sort_unstable_by(f64::total_cmp);
         corners.dedup();
+        let curvature = curvature(&edges, bounds);
         Self {
             edges,
             corners,
             bounds,
+            curvature,
         }
     }
 
@@ -181,59 +211,19 @@ impl Outline {
             ..self.corners.partition_point(|corner| *corner < v1);
         let mut spans = self.spans(at(0));
         for v in (1..5).map(at).chain(self.corners[inside].iter().copied()) {
-            spans = common(&spans, &self.spans(v));
+            let next = self.spans(v);
+            spans = spans
+                .iter()
+                .flat_map(|(a0, a1)| {
+                    next.iter().filter_map(move |(b0, b1)| {
+                        let (start, end) = (a0.max(*b0), a1.min(*b1));
+                        (end > start).then_some((start, end))
+                    })
+                })
+                .collect();
         }
         spans
     }
-
-    /// The spans along the band `v0..v1` that keep `air` from the outline on
-    /// every side, as CSS's `shape-padding` keeps a shape's content: the
-    /// band's spans less `air` at both ends, and past its sides, at the
-    /// middles of `MARGIN` equal parts of `air` and at the outline's corners
-    /// there, the spans less a disc's half-chord at that distance. The band
-    /// widened by `air` and cut by `air` kept a line up to 1.4 times as far
-    /// from a sloping outline, and set the heads of a domed balloon's columns
-    /// an em low.
-    pub(super) fn padded(&self, v0: f64, v1: f64, air: f64) -> Spans {
-        let less = |spans: Spans, by: f64| -> Spans {
-            (spans.into_iter())
-                .map(|(start, end)| (start + by, end - by))
-                .filter(|(start, end)| end > start)
-                .collect()
-        };
-        let mut spans = less(self.band(v0, v1), air);
-        if air <= 0.0 {
-            return spans;
-        }
-        let near = |corner: &&f64| {
-            (v0 - air..v0).contains(*corner) || (**corner > v1 && **corner < v1 + air)
-        };
-        let rows = (0..MARGIN)
-            .map(|part| air * (f64::from(part) + 0.5) / f64::from(MARGIN))
-            .flat_map(|distance| [v0 - distance, v1 + distance])
-            .chain(self.corners.iter().filter(near).copied());
-        for v in rows {
-            let distance = (v0 - v).max(v - v1);
-            let chord = (air * air - distance * distance).max(0.0).sqrt();
-            spans = common(&spans, &less(self.spans(v), chord));
-        }
-        spans
-    }
-}
-
-/// The rows a line's margin is sampled at past each side of its band.
-const MARGIN: u32 = 6;
-
-/// Where `a` and `b` overlap.
-fn common(a: &Spans, b: &Spans) -> Spans {
-    a.iter()
-        .flat_map(|(a0, a1)| {
-            b.iter().filter_map(move |(b0, b1)| {
-                let (start, end) = (a0.max(*b0), a1.min(*b1));
-                (end > start).then_some((start, end))
-            })
-        })
-        .collect()
 }
 
 /// The inline position lines in `bands` are centred on: of their spans'

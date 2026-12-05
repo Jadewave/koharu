@@ -6,7 +6,7 @@ use koharu_secrets::ExposeSecret;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use super::send_json;
+use super::{Chat, send_json};
 use crate::{GenerationConfig, Model, Provider, Result, TranslationRequest, display_name, prompt};
 
 // MiniMax recommends compatibility APIs, but this provider intentionally uses its native route.
@@ -89,6 +89,67 @@ pub(super) async fn translate(
         .message
         .content;
     Ok(prompt::translations("minimax", &text, &request.segments)?)
+}
+
+/// Asks the model for a JSON answer: the analysis of the work. MiniMax takes text only, so the
+/// pictures of the pages cannot be sent, and it has no schema to enforce, so the schema is told
+/// to the model in its instructions.
+pub(super) async fn chat_json(
+    client: &Client,
+    model: &str,
+    generation: &GenerationConfig,
+    chat: Chat,
+) -> Result<String> {
+    if !chat.images.is_empty() {
+        return Err(anyhow::anyhow!(
+            "MiniMax models read text only: turn Vision off for the analysis model"
+        )
+        .into());
+    }
+    let api_key = koharu_secrets::get("minimax")?.context("minimax API key is not configured")?;
+    let system = format!(
+        "{}\n\nAnswer with one JSON object that follows this JSON Schema:\n{}",
+        chat.system, chat.schema
+    );
+    let response: Response = send_json(
+        "minimax",
+        client
+            .post(URL)
+            .bearer_auth(api_key.expose_secret())
+            .json(&Request {
+                model,
+                messages: [
+                    Message {
+                        role: "system",
+                        content: system,
+                    },
+                    Message {
+                        role: "user",
+                        content: chat.user,
+                    },
+                ],
+                temperature: generation.temperature,
+                top_p: generation.top_p,
+                max_completion_tokens: generation.max_tokens,
+                response_format: None,
+            }),
+    )
+    .await?;
+    if response.base_resp.status_code != 0 {
+        return Err(anyhow::anyhow!(
+            "MiniMax returned status {}: {}",
+            response.base_resp.status_code,
+            response.base_resp.status_msg
+        )
+        .into());
+    }
+    Ok(response
+        .choices
+        .into_iter()
+        .next()
+        .context("MiniMax returned no choices")?
+        .message
+        .content)
 }
 
 #[derive(Serialize)]

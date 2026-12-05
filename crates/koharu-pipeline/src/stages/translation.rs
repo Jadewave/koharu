@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -12,7 +12,8 @@ use koharu_scene::{
     Translation,
 };
 use koharu_translator::{
-    AnalysisPage, PageAnalysis, Provider, TranslationRequest, Translator, needs_translation,
+    AnalysisPage, PageAnalysis, Provider, RollingStory, StoryPages, TranslationContext,
+    TranslationRequest, Translator, needs_translation,
 };
 
 use crate::TranslationConfig;
@@ -21,14 +22,15 @@ use super::{StageInput, StageProcessor, finish, generation};
 
 const PRODUCER: &str = "dev.koharu.pipeline.translation";
 
-/// With a local vision model, up to this many consecutive pages can be translated in one
-/// request. It is 1: a page at a time. Three pages took an hour and a half on a CPU and
-/// translated worse; the pronouns the model chooses are kept page to page by the glossary
-/// instead (see `address::PairBook` in the translator, which locks a pair once the
-/// translations have confirmed it).
-const CLUSTER_PAGES: usize = 1;
-/// A request never carries more segments than this, which keeps its output within the limit.
-const CLUSTER_MAX_SEGMENTS: usize = 40;
+/// An earlier line is cut to this many characters, so that one runaway OCR line cannot use up
+/// the budget meant for the whole work.
+const CONTEXT_LINE_CHARS: usize = 300;
+/// How much of the context budget, in thirds, goes to the lines nearest to the page. The rest
+/// goes to older lines that talk about what the page talks about.
+const CONTEXT_RECENT_THIRDS: usize = 2;
+/// The total weight of rare character pairs an older line must share with the page to be worth
+/// replaying; a few pairs that most lines have weigh too little to reach it.
+const CONTEXT_MIN_SHARED_WEIGHT: f64 = 3.0;
 
 pub(super) struct Processor {
     config: TranslationConfig,
@@ -37,9 +39,12 @@ pub(super) struct Processor {
     /// by text content: the source they were made from, and the translation. Each page takes
     /// its own when its turn comes.
     pending: Mutex<BTreeMap<EntityId, (String, String)>>,
-    /// What the vision models learned about each page before the translation began: the
+    /// What the analysis model learned about each page before the translation began: the
     /// notes the translation model reads with the page and the corrections of its OCR text.
     analysis: Mutex<BTreeMap<EntityId, PageAnalysis>>,
+    /// The story of the work as the translation model kept it, by the last page of the request
+    /// it was kept after: the story the next request is translated with. A run begins with none.
+    stories: Mutex<BTreeMap<EntityId, RollingStory>>,
 }
 
 impl Processor {
@@ -49,19 +54,103 @@ impl Processor {
             translator,
             pending: Mutex::new(BTreeMap::new()),
             analysis: Mutex::new(BTreeMap::new()),
+            stories: Mutex::new(BTreeMap::new()),
         }
     }
 
-    fn analysis(&self) -> std::sync::MutexGuard<'_, BTreeMap<EntityId, PageAnalysis>> {
-        self.analysis
+    fn stories(&self) -> std::sync::MutexGuard<'_, BTreeMap<EntityId, RollingStory>> {
+        self.stories
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    fn pending(&self) -> std::sync::MutexGuard<'_, BTreeMap<EntityId, (String, String)>> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+    /// The story as it stood before `input.page`: the one the model kept after the nearest
+    /// earlier page of this run. With none (a run that begins in the middle of the work, or one
+    /// page translated alone) it is written from the lines translated before. Never an error:
+    /// the page is then translated without it.
+    async fn story_before(&self, input: &StageInput) -> RollingStory {
+        match self.try_story_before(input).await {
+            Ok(story) => story,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "could not read the story so far; the page is translated without it");
+                RollingStory::default()
+            }
+        }
+    }
+
+    async fn try_story_before(&self, input: &StageInput) -> Result<RollingStory> {
+        let earlier: Vec<EntityId> = input
+            .scene
+            .pages()
+            .map(|page| page.id())
+            .take_while(|page| *page != input.page)
+            .collect();
+        let kept = {
+            let stories = self.stories();
+            earlier.iter().rev().find_map(|page| stories.get(page).cloned())
+        };
+        if let Some(story) = kept {
+            return Ok(story);
+        }
+        let language = LanguageTag::new(self.config.target_language.tag())?;
+        let lines = select_context(
+            earlier_lines(input, &language)?,
+            &[],
+            self.config.context_chars,
+        );
+        if lines.is_empty() {
+            return Ok(RollingStory::default());
+        }
+        tracing::info!(lines = lines.len(), "writing the story so far from the earlier translations");
+        let story = self
+            .translator
+            .update_story(
+                &self.config.model,
+                self.config.generation,
+                self.config.target_language,
+                &RollingStory::default(),
+                StoryPages {
+                    pictures: Vec::new(),
+                    lines,
+                    pages: Vec::new(),
+                },
+                self.config.story_chars,
+            )
+            .await?;
+        if let Some(last) = earlier.last() {
+            self.stories().insert(*last, story.clone());
+        }
+        Ok(story)
+    }
+
+    /// The model reads the pages it has just translated, their pictures and their lines, into
+    /// the story, which the next request is translated with; it is kept under the last page of
+    /// the request. A failure is only logged: the next request is translated with the story as
+    /// it was.
+    async fn advance_story(&self, before: &RollingStory, pages: StoryPages, last: EntityId) {
+        if pages.lines.is_empty() {
+            return;
+        }
+        let result = self
+            .translator
+            .update_story(
+                &self.config.model,
+                self.config.generation,
+                self.config.target_language,
+                before,
+                pages,
+                self.config.story_chars,
+            )
+            .await;
+        match result {
+            Ok(story) => {
+                tracing::debug!(cast = story.cast.len(), "story kept after the pages");
+                self.stories().insert(last, story);
+            }
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "could not update the story after the pages");
+            }
+        }
     }
 
     /// True when a glossary is written for this model selection (local models only).
@@ -69,10 +158,11 @@ impl Processor {
         self.config.model.provider == koharu_translator::Provider::Local
     }
 
-    /// Lets the vision models of the analysis read every page (picture and OCR text) before
-    /// any page is translated: they write the glossary of the whole work and the notes for
-    /// every page. Returns whether any page was read; a failure never fails the run, the pages
-    /// are then translated as they were without it.
+    /// Lets the analysis model the user chose read every page (picture and OCR text) before any
+    /// page is translated: it writes the glossary of the whole work and the notes for every
+    /// page. With no analysis model chosen nothing is read here, and the translation model reads
+    /// each page itself. Returns whether any page was read; a failure never fails the run, the
+    /// pages are then translated as they were without it.
     pub(super) async fn analyze_work(
         &self,
         project: &str,
@@ -82,10 +172,11 @@ impl Processor {
         // A new run: whatever an earlier run left over is stale, and the tokens are counted anew.
         self.pending().clear();
         self.analysis().clear();
+        self.stories().clear();
         self.translator.reset_token_usage();
-        if !self.translator.analysis_enabled() {
+        let Some(selection) = self.config.analysis.as_ref() else {
             return false;
-        }
+        };
         let mut order = Vec::new();
         let mut pages = Vec::new();
         for input in &inputs {
@@ -129,7 +220,7 @@ impl Processor {
         }
         match self
             .translator
-            .analyze_work(project, self.config.target_language, &pages, stop)
+            .analyze_work(project, self.config.target_language, selection, &pages, stop)
             .await
         {
             Ok(results) => {
@@ -158,6 +249,7 @@ impl Processor {
     ) -> Result<()> {
         // A new run: whatever an earlier run left over is stale.
         self.pending().clear();
+        self.stories().clear();
         self.translator
             .build_glossary(
                 &self.config.model,
@@ -223,9 +315,7 @@ impl StageProcessor for Processor {
             edit.observe::<SourceText>(*entity)?;
             edit.observe::<Translation>(*entity)?;
         }
-        let layers = current.layers;
-        let mut worded = Vec::new();
-        for (index, (entity, source)) in current.targets.into_iter().enumerate() {
+        for (entity, source) in current.targets {
             if input
                 .scene
                 .component::<Translation>(entity)?
@@ -238,10 +328,6 @@ impl StageProcessor for Processor {
                 None => silent_text(&source)
                     .unwrap_or_else(|| clean_translation(&source, &source)),
             };
-            worded.push(super::place::Worded {
-                layer: layers[index],
-                words: text.clone(),
-            });
             edit.set(
                 entity,
                 &Translation {
@@ -250,14 +336,14 @@ impl StageProcessor for Processor {
                 },
             )?;
         }
-        super::place::place(&input, &mut edit, &worded, &language, &generated).await?;
         finish(edit)
     }
 }
 
 impl Processor {
-    /// Translates the current page, together with the next ones when the local vision model
-    /// can take them: the pages go to the model as one scene, each with its image. The
+    /// Translates the current page, together with the next ones when `batch_pages` asks for
+    /// them and the model sees the pages: the pages go to the model as one scene, each with its
+    /// image. The
     /// translations of the later pages are kept in `pending`; those of the current page are
     /// returned.
     async fn translate_pages(
@@ -267,6 +353,7 @@ impl Processor {
     ) -> Result<(&'static str, BTreeMap<EntityId, String>)> {
         let local = self.config.model.provider == Provider::Local;
         let mut pages = vec![current.clone()];
+        let mut page_ids = vec![input.page];
         let mut images: Vec<Arc<DynamicImage>> = Vec::new();
         // A page the vision models read is translated from text alone: their notes say who
         // speaks to whom and with which words, and their corrections replace the OCR errors.
@@ -275,6 +362,15 @@ impl Processor {
             .iter()
             .map(|&target| current.targets[target].1.clone())
             .collect();
+        // The earlier pages of the work as the scene holds them, corrections of the user
+        // included: both ways of translating the page read them, so that names, terms and the
+        // way people speak stay the same from page to page.
+        let language = LanguageTag::new(self.config.target_language.tag())?;
+        let context = select_context(
+            earlier_lines(input, &language)?,
+            &read,
+            self.config.context_chars,
+        );
         let analysis = self.analysis().get(&input.page).cloned();
         let notes = analysis
             .as_ref()
@@ -301,6 +397,7 @@ impl Processor {
                     &read,
                     picture,
                     self.config.instructions.as_deref(),
+                    context.clone(),
                 )
                 .await
             {
@@ -328,7 +425,6 @@ impl Processor {
         }
         let with_images = !images.is_empty();
         if with_images
-            && local
             && input.entities.is_none()
             && input.region.is_none()
             && let Some(order) = input.pages.as_deref()
@@ -336,7 +432,7 @@ impl Processor {
         {
             let mut total = current.translatable().len();
             for &page in &order[position + 1..] {
-                if pages.len() >= CLUSTER_PAGES || total >= CLUSTER_MAX_SEGMENTS {
+                if pages.len() >= self.config.batch_pages || total >= self.config.max_segments {
                     break;
                 }
                 let texts = page_texts(input, page, |entity| {
@@ -346,7 +442,7 @@ impl Processor {
                 if count == 0 {
                     continue;
                 }
-                if total + count > CLUSTER_MAX_SEGMENTS {
+                if total + count > self.config.max_segments {
                     break;
                 }
                 let Some(image) = input.images.get(&input.scene, page, "source").await? else {
@@ -355,6 +451,7 @@ impl Processor {
                 total += count;
                 images.push(image);
                 pages.push(texts);
+                page_ids.push(page);
             }
         }
 
@@ -386,9 +483,11 @@ impl Processor {
             segments = expected,
             images = marked.len(),
             analysed = notes.is_some(),
+            context = context.len(),
             "translating pages together"
         );
         let mut request = TranslationRequest::new(segments, self.config.target_language);
+        request.context = context;
         if let Some(notes) = notes.as_deref() {
             tracing::debug!(%notes, "notes the translation model reads with the page");
         }
@@ -404,16 +503,29 @@ impl Processor {
                 request = request.with_speakers();
             }
         }
-        let instructions = [self.config.instructions.as_deref(), notes.as_deref()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        // The story the model kept of the work before these pages: it reads it with them, and
+        // returns it updated with them (below).
+        let story = if self.config.story_chars > 0 {
+            self.story_before(input).await
+        } else {
+            RollingStory::default()
+        };
+        let rendered = story.render(self.config.story_chars);
+        let instructions = [
+            self.config.instructions.as_deref(),
+            notes.as_deref(),
+            Some(rendered.as_str()).filter(|rendered| !rendered.is_empty()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n");
         if !instructions.is_empty() {
             request = request.with_instructions(instructions);
         }
+        let pictures = marked.clone();
         if with_images {
-            request = if local {
+            request = if local || marked.len() > 1 {
                 request.with_pages(marked, segment_pages)
             } else if let Some(image) = marked.into_iter().next() {
                 request.with_image(image)
@@ -440,12 +552,28 @@ impl Processor {
         let mut translated = translated.into_iter();
         let mut own = BTreeMap::new();
         let mut pending = self.pending();
+        // What the pages say and how they ended up translated, for the story; a line the user
+        // translated counts as the user wrote it.
+        let mut told = Vec::new();
+        let mut told_pages = Vec::new();
         for (index, texts) in pages.iter().enumerate() {
             for target in texts.translatable() {
                 let Some(text) = translated.next() else {
                     break;
                 };
                 let (content, source) = &texts.targets[target];
+                if self.config.story_chars > 0 {
+                    let by_user = input
+                        .scene
+                        .component::<Translation>(*content)?
+                        .filter(|value| matches!(value.text.origin, Origin::User))
+                        .map(|value| value.text.value.clone());
+                    told.push(TranslationContext {
+                        source: source.clone(),
+                        translation: by_user.unwrap_or_else(|| clean_translation(source, &text)),
+                    });
+                    told_pages.push(index);
+                }
                 if index == 0 {
                     own.insert(*content, text);
                 } else {
@@ -453,8 +581,150 @@ impl Processor {
                 }
             }
         }
+        drop(pending);
+        // One update for the whole request: the next request reads what all its pages told. A
+        // single line or region translated again does not tell the story of its page.
+        if self.config.story_chars > 0
+            && input.entities.is_none()
+            && input.region.is_none()
+            && let Some(&last) = page_ids.last()
+        {
+            let pages = StoryPages {
+                pictures,
+                lines: told,
+                pages: told_pages,
+            };
+            self.advance_story(&story, pages, last).await;
+        }
         Ok((provider, own))
     }
+}
+
+/// The lines of the pages before `input.page`, in reading order, that already have a
+/// translation in `language`, as the scene holds them: a line the user corrected is replayed as
+/// corrected, and a page that was never translated adds nothing. The page order is that of the
+/// whole project, not of the run, so a page translated alone still reads the pages before it.
+fn earlier_lines(input: &StageInput, language: &LanguageTag) -> Result<Vec<TranslationContext>> {
+    let mut lines = Vec::new();
+    for page in input.scene.pages().map(|page| page.id()) {
+        if page == input.page {
+            break;
+        }
+        for (content, source) in page_texts(input, page, |_| Ok(true))?.targets {
+            if !needs_translation(&source) {
+                continue;
+            }
+            let Some(translation) = input.scene.component::<Translation>(content)? else {
+                continue;
+            };
+            let text = translation.text.value.trim();
+            if text.is_empty()
+                || text == source.trim()
+                || translation
+                    .language
+                    .as_ref()
+                    .is_some_and(|tag| tag != language)
+            {
+                continue;
+            }
+            lines.push(TranslationContext {
+                source: source.trim().chars().take(CONTEXT_LINE_CHARS).collect(),
+                translation: text.chars().take(CONTEXT_LINE_CHARS).collect(),
+            });
+        }
+    }
+    Ok(lines)
+}
+
+/// What the model reads of the earlier lines, within `budget` characters (source and
+/// translation together). All of them when they fit. Otherwise the newest lines take two thirds
+/// of the budget, since the page continues them, and the rest goes to the older lines that share
+/// the most rare character pairs with the page (a name, a term), weighed by how few lines hold
+/// the pair. Pairs of characters stand in for words because the sources are mostly written
+/// without spaces. The lines keep their reading order.
+fn select_context(
+    history: Vec<TranslationContext>,
+    page: &[String],
+    budget: usize,
+) -> Vec<TranslationContext> {
+    let cost = |line: &TranslationContext| {
+        line.source.chars().count() + line.translation.chars().count()
+    };
+    if budget == 0 {
+        return Vec::new();
+    }
+    if history.iter().map(cost).sum::<usize>() <= budget {
+        return history;
+    }
+
+    let recent_budget = budget * CONTEXT_RECENT_THIRDS / 3;
+    let mut used = 0;
+    let mut first_recent = history.len();
+    while first_recent > 0 {
+        let next = cost(&history[first_recent - 1]);
+        if used + next > recent_budget {
+            break;
+        }
+        used += next;
+        first_recent -= 1;
+    }
+
+    let wanted: HashSet<(char, char)> = page.iter().flat_map(|text| character_pairs(text)).collect();
+    let line_pairs: Vec<HashSet<(char, char)>> = history
+        .iter()
+        .map(|line| character_pairs(&line.source))
+        .collect();
+    let mut lines_with: HashMap<(char, char), usize> = HashMap::new();
+    for pairs in &line_pairs {
+        for pair in pairs {
+            *lines_with.entry(*pair).or_default() += 1;
+        }
+    }
+    let total = history.len() as f64;
+    let mut ranked: Vec<(f64, usize)> = (0..first_recent)
+        .filter_map(|index| {
+            let weight: f64 = line_pairs[index]
+                .iter()
+                .filter(|pair| wanted.contains(*pair))
+                .map(|pair| (1.0 + total / lines_with[pair] as f64).ln())
+                .sum();
+            (weight >= CONTEXT_MIN_SHARED_WEIGHT).then_some((weight, index))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+
+    let mut keep: BTreeSet<usize> = (first_recent..history.len()).collect();
+    for (_, index) in ranked {
+        let next = cost(&history[index]);
+        if used + next <= budget {
+            used += next;
+            keep.insert(index);
+        }
+    }
+    history
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| keep.contains(index))
+        .map(|(_, line)| line)
+        .collect()
+}
+
+/// The pairs of neighbouring letters, digits or ideographs of a text; punctuation and spaces
+/// break a pair.
+fn character_pairs(text: &str) -> HashSet<(char, char)> {
+    let mut pairs = HashSet::new();
+    let mut previous = None;
+    for character in text.chars() {
+        if character.is_alphanumeric() {
+            if let Some(before) = previous {
+                pairs.insert((before, character));
+            }
+            previous = Some(character);
+        } else {
+            previous = None;
+        }
+    }
+    pairs
 }
 
 /// The text layers of a page: their content, source text, and where each lies on the page.
@@ -462,8 +732,6 @@ impl Processor {
 struct PageTexts {
     targets: Vec<(EntityId, String)>,
     boxes: Vec<Option<[f64; 4]>>,
-    /// The text layer showing each target's content.
-    layers: Vec<EntityId>,
 }
 
 impl PageTexts {
@@ -484,7 +752,6 @@ fn page_texts(
     let mut texts = PageTexts {
         targets: Vec::new(),
         boxes: Vec::new(),
-        layers: Vec::new(),
     };
     if let Some(group) = input.scene.page(page)?.text_group()? {
         for layer in group.text_layers()? {
@@ -498,7 +765,6 @@ fn page_texts(
             if !source.text.value.trim().is_empty() {
                 texts.targets.push((content.id(), source.text.value));
                 texts.boxes.push(layer.frame()?.as_ref().and_then(bounds));
-                texts.layers.push(layer.id());
             }
         }
     }
@@ -731,7 +997,75 @@ fn clean_translation(source: &str, text: &str) -> String {
 mod tests {
     use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 
-    use super::{bounds, clean_translation, mark_segments, silent_text};
+    use koharu_translator::TranslationContext;
+
+    use super::{bounds, clean_translation, mark_segments, select_context, silent_text};
+
+    fn line(source: &str, translation: &str) -> TranslationContext {
+        TranslationContext {
+            source: source.to_owned(),
+            translation: translation.to_owned(),
+        }
+    }
+
+    fn numbered(count: usize) -> Vec<TranslationContext> {
+        (0..count)
+            .map(|index| line(&format!("line{index:03}"), &format!("dong{index:03}")))
+            .collect()
+    }
+
+    fn cost(lines: &[TranslationContext]) -> usize {
+        lines
+            .iter()
+            .map(|line| line.source.chars().count() + line.translation.chars().count())
+            .sum()
+    }
+
+    #[test]
+    fn every_earlier_line_goes_when_it_fits() {
+        let history = numbered(5);
+        assert_eq!(select_context(history.clone(), &[], 1000), history);
+    }
+
+    #[test]
+    fn a_zero_budget_sends_no_context() {
+        assert!(select_context(numbered(5), &[], 0).is_empty());
+    }
+
+    #[test]
+    fn the_newest_lines_stay_when_the_work_is_too_long() {
+        // A line costs 14; two thirds of 90 is 60, which holds four lines.
+        let kept = select_context(numbered(40), &[], 90);
+        assert_eq!(kept.len(), 4);
+        assert_eq!(kept[0].source, "line036");
+        assert_eq!(kept[3].source, "line039");
+    }
+
+    #[test]
+    fn an_old_line_that_shares_a_name_with_the_page_is_kept_in_order() {
+        let mut history = numbered(40);
+        history[3] = line("ミナト先輩は来ない", "Anh Minato không đến");
+        let kept = select_context(history, &["ミナト先輩、どこ？".to_owned()], 150);
+        assert_eq!(kept[0].source, "ミナト先輩は来ない");
+        assert_eq!(kept.last().unwrap().source, "line039");
+        assert!(cost(&kept) <= 150);
+    }
+
+    #[test]
+    fn words_that_every_line_has_do_not_pull_old_lines_in() {
+        let history: Vec<_> = (0..40)
+            .map(|index| line(&format!("そうです{index:03}"), &format!("Vâng{index:03}")))
+            .collect();
+        let kept = select_context(history, &["そうです".to_owned()], 120);
+        assert!(kept.len() <= 6);
+        assert!(kept[0].source.as_str() >= "そうです030");
+    }
+
+    #[test]
+    fn a_line_longer_than_the_budget_is_skipped() {
+        let history = vec![line(&"あ".repeat(500), &"a".repeat(500)), line("x", "y")];
+        assert_eq!(select_context(history, &[], 100), vec![line("x", "y")]);
+    }
 
     #[test]
     fn segments_are_outlined_and_tagged_on_a_copy_of_the_page() {

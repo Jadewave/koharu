@@ -16,7 +16,6 @@ mod script;
 mod text;
 mod text_renderer;
 mod types;
-pub mod typeset;
 
 pub use config::TypesettingConfig;
 pub use error::{Error, Result};

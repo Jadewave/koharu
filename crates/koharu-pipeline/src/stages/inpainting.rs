@@ -371,11 +371,8 @@ impl Model {
 
 /// Where the page's text, balloons, and panels are, which the clean-up reads each lettering's
 /// paper by.
-async fn layout(input: &StageInput) -> Result<clean::Layout> {
+fn layout(input: &StageInput) -> Result<clean::Layout> {
     let mut layout = clean::Layout::default();
-    let masks = super::block_masks(input).await?;
-    let owned: std::collections::HashSet<_> = masks.iter().map(|own| own.region).collect();
-    layout.blocks = masks.into_iter().map(|own| (own.rect, own.mask)).collect();
     for entity in input.scene.descendants(input.page)? {
         let id = entity.id();
         let Some(region) = input.scene.component::<Region>(id)? else {
@@ -405,7 +402,7 @@ async fn layout(input: &StageInput) -> Result<clean::Layout> {
             layout.balloons.push(polygon);
         } else if region.kind == PanelRegion::kind() {
             layout.panels.push(bounds);
-        } else if region.kind == TextRegion::kind() && !owned.contains(&id) {
+        } else if region.kind == TextRegion::kind() {
             layout.texts.push(bounds);
         }
     }
@@ -493,7 +490,7 @@ async fn prepare(input: &StageInput) -> Result<InpaintInput> {
             }
         }
     }
-    let layout = layout(input).await?;
+    let layout = layout(input)?;
     Ok(InpaintInput {
         image: source,
         original,

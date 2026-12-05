@@ -97,17 +97,50 @@ pub(crate) async fn translate(
     }
 }
 
-/// Asks an OpenAI-compatible server (the one of `providers.openai_compatible`) for a JSON
-/// answer and returns its text.
+/// Asks the model of a hosted provider for a JSON answer and returns its text: the analysis of
+/// the work reads pages through it. A local model answers through its own backend.
 pub(crate) async fn chat_json(
     client: &Client,
     providers: &ProvidersConfig,
-    model: &str,
+    selection: &ModelSelection,
     generation: &GenerationConfig,
     chat: Chat,
 ) -> Result<String> {
-    openai_compatible::chat_json(client, &providers.openai_compatible, model, generation, chat)
-        .await
+    let model = selection
+        .model
+        .as_deref()
+        .with_context(|| format!("{} requires a selected model", selection.provider))?;
+
+    match selection.provider {
+        Provider::OpenAi => openai::chat_json(client, model, generation, chat).await,
+        Provider::Gemini => gemini::chat_json(client, model, generation, chat).await,
+        Provider::Claude => claude::chat_json(client, model, generation, chat).await,
+        Provider::Grok => grok::chat_json(client, model, generation, chat).await,
+        Provider::MiniMax => minimax::chat_json(client, model, generation, chat).await,
+        Provider::DeepSeek => deepseek::chat_json(client, model, generation, chat).await,
+        Provider::OpenAiCompatible => {
+            openai_compatible::chat_json(
+                client,
+                &providers.openai_compatible,
+                model,
+                generation,
+                chat,
+            )
+            .await
+        }
+        Provider::OpenRouter => openrouter::chat_json(client, model, generation, chat).await,
+        Provider::LmStudio => {
+            lm_studio::chat_json(client, &providers.lm_studio, model, generation, chat).await
+        }
+        Provider::DeepL | Provider::GoogleCloudTranslation | Provider::Caiyun => {
+            Err(anyhow::anyhow!(
+                "{} translates text and cannot read pages for the analysis",
+                selection.provider
+            )
+            .into())
+        }
+        Provider::Local => unreachable!("a local model answers through its own backend"),
+    }
 }
 
 pub(crate) async fn models(client: &Client, providers: &ProvidersConfig) -> Vec<Model> {

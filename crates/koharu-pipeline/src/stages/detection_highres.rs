@@ -275,25 +275,24 @@ async fn write_page(
         None
     };
 
-    let mut regions: Vec<Option<EntityId>> = vec![None; layout.lettering.len()];
+    let mut masked = Vec::new();
     for (index, (lettering, measured)) in layout.lettering.iter().zip(&typography).enumerate() {
+        masked.push(index);
         if !kept(lettering.bbox) {
             continue;
         }
         let bubble = lettering
             .bubble
             .and_then(|bubble| bubbles.get(bubble).copied().flatten());
-        let (region, layer) =
-            write_lettering(edit, page, lettering, measured.as_ref(), bubble, generation)
-                .with_context(|| format!("failed to write lettering {index}"))?;
-        regions[index] = Some(region);
+        let layer = write_lettering(edit, page, lettering, measured.as_ref(), bubble, generation)
+            .with_context(|| format!("failed to write lettering {index}"))?;
         if let Some(group) = managed_text_group {
             edit.move_entity(layer, Some(group), At::End)
                 .context("failed to place the detected text layer in its group")?;
         }
     }
 
-    write_mask(input, edit, page, layout, &typography, &image, &regions).await
+    write_mask(input, edit, page, layout, &typography, &image).await
 }
 
 /// Writes a detected region's geometry, kind, and analysis to `entity`.
@@ -339,7 +338,7 @@ fn write_lettering(
     measured: Option<&Measured>,
     bubble: Option<EntityId>,
     generation: &Generation,
-) -> Result<(EntityId, EntityId)> {
+) -> Result<EntityId> {
     let entity = edit
         .add_entity(page, At::End)
         .context("failed to create a detected region")?;
@@ -445,7 +444,7 @@ fn write_lettering(
             edit.relate::<FitsTo>(layer, entity)?;
         }
     }
-    Ok((entity, layer))
+    Ok(layer)
 }
 
 /// The box `bbox` that a lettering turned by `tilt` degrees clockwise, about its centre,
@@ -553,7 +552,6 @@ async fn write_mask(
     layout: &Layout,
     typography: &[Option<Measured>],
     image: &RgbImage,
-    regions: &[Option<EntityId>],
 ) -> Result<()> {
     let (width, height) = image.dimensions();
     let boxes = layout
@@ -587,50 +585,11 @@ async fn write_mask(
                 width,
                 height,
             )
-            .map(|grown| (index, grown))
         })
         .collect::<Vec<_>>();
 
     let mut mask = GrayImage::new(width, height);
-    for (index, ([left, top, right, bottom], canvas)) in grown {
-        // The lettering's own mask, over the part of its rectangle on the page, kept for what reads
-        // and cleans each lettering: the neighbours' glyphs are blanked from its crop, and its
-        // block is the paper it fills.
-        if let Some(region) = regions[index] {
-            let (x, y) = (left.max(0), top.max(0));
-            let part = image::imageops::crop_imm(
-                &canvas,
-                (x - left) as u32,
-                (y - top) as u32,
-                (right - x) as u32,
-                (bottom - y) as u32,
-            )
-            .to_image();
-            let mut bytes = Cursor::new(Vec::new());
-            PngEncoder::new_with_quality(&mut bytes, CompressionType::Fast, FilterType::NoFilter)
-                .write_image(
-                part.as_raw(),
-                part.width(),
-                part.height(),
-                ExtendedColorType::L8,
-            )?;
-            edit.set_asset(
-                region,
-                &AssetRole::new(super::BLOCK_MASK)?,
-                AssetInput::new(
-                    Arc::<[u8]>::from(bytes.into_inner()),
-                    "image/png",
-                    AssetMetadata {
-                        width: Some(part.width()),
-                        height: Some(part.height()),
-                        attributes: BTreeMap::from([
-                            ("x".to_owned(), x.to_string()),
-                            ("y".to_owned(), y.to_string()),
-                        ]),
-                    },
-                ),
-            )?;
-        }
+    for ([left, top, right, bottom], canvas) in grown {
         for y in top.max(0)..bottom {
             for x in left.max(0)..right {
                 if canvas.get_pixel((x - left) as u32, (y - top) as u32).0[0] != 0 {

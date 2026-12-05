@@ -448,6 +448,29 @@ export type ModelResources = {
 	devices: DeviceResources[],
 };
 
+/**
+ * The model that reads the pages of the analysis, as the user chose it in the translation
+ * settings. Any model of the picker can read: local, or hosted by any provider.
+ */
+export type AnalysisSelection = {
+	model: ModelSelection,
+	/**
+	 * Whether the model is sent the pictures of the pages. Off: it reads the OCR text only,
+	 * which is what a model without vision can do.
+	 */
+	vision: boolean,
+	/**
+	 * Whether the model thinks while it reads a page. Slower, and it needs `max_tokens` to be
+	 * large.
+	 */
+	reasoning: boolean,
+	/**
+	 * How many pages (pictures) one request carries, the pages repeated from the window before
+	 * it included. A local model has a limited context: give it fewer pages.
+	 */
+	batch_pages: number,
+};
+
 export type ModelSelection = {
 	provider: Provider,
 	model?: string | null,
@@ -622,7 +645,44 @@ export type Translation = {
 
 export type TranslationConfig = {
 	model: ModelSelection,
+	/**
+	 * The sampling, reasoning and vision settings of `model`.
+	 */
 	generation: GenerationConfig,
+	/**
+	 * The model that reads the pages and tells `model` who speaks to whom before it translates.
+	 * None: no analysis, and `model` alone reads each page with `generation` (its vision and
+	 * reasoning switches).
+	 */
+	analysis: AnalysisSelection | null,
+	/**
+	 * How many consecutive pages `model` translates in one request when it sees the pages: each
+	 * page goes as an image whose outlines carry the numbers of its OCR lines, and the lines of
+	 * all the pages follow in the text. 1 is a page at a time.
+	 */
+	batch_pages: number,
+	/**
+	 * The most OCR lines a request of several pages carries: no page is added to the request
+	 * once its lines would pass this, which keeps the answer within the output limit. A single
+	 * page is always translated whole.
+	 */
+	max_segments: number,
+	/**
+	 * The most characters of earlier translated pages replayed to `model` with each page, so
+	 * that names, terms and the way people speak stay the same through the work. Every earlier
+	 * page goes when they fit; when they do not, the latest lines go first and the rest of the
+	 * budget is spent on older lines that share names or words with the page. 0 sends none.
+	 */
+	context_chars: number,
+	/**
+	 * The most characters the running story of the work may take in the prompt of every
+	 * request. With it, `model` itself keeps the story while it translates: after each request
+	 * (the `batch_pages` pages translated together) it reads their pictures and the lines it
+	 * translated and updates a summary of the work and the cast with the words each character
+	 * uses for themselves and for the others, and the next request is translated with it. One
+	 * more request per translation request. 0 turns it off.
+	 */
+	story_chars: number,
 	target_language: string,
 	instructions: string | null,
 };
