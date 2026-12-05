@@ -6,7 +6,7 @@ use koharu_secrets::ExposeSecret;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use super::send_json;
+use super::{Chat, send_json};
 use crate::{
     GenerationConfig, Model, Provider, Result, TranslationRequest, backend::encode_image,
     display_name, prompt,
@@ -79,16 +79,19 @@ pub(super) async fn translate(
 ) -> Result<Vec<String>> {
     let api_key = koharu_secrets::get("openai")?.context("openai API key is not configured")?;
     let (system, user) = prompt::prompts(request)?;
-    let user_content = match request.image.as_deref() {
-        Some(image) => MessageContent::Parts(vec![
-            ContentPart::Text { text: user },
-            ContentPart::ImageUrl {
+    let images = request.images();
+    let user_content = if images.is_empty() {
+        MessageContent::Text(user)
+    } else {
+        let mut parts = vec![ContentPart::Text { text: user }];
+        for image in &images {
+            parts.push(ContentPart::ImageUrl {
                 image_url: ImageUrl {
                     url: encode_image(image)?.data_url(),
                 },
-            },
-        ]),
-        None => MessageContent::Text(user),
+            });
+        }
+        MessageContent::Parts(parts)
     };
     let body = ChatRequest {
         model,
@@ -136,6 +139,71 @@ pub(super) async fn translate(
         .content
         .context("OpenAI returned no message content")?;
     Ok(prompt::translations("openai", &text, &request.segments)?)
+}
+
+/// Asks the model for a JSON answer: the analysis of the work. The schema is not strict: it
+/// leaves properties optional, which strict structured outputs do not allow.
+pub(super) async fn chat_json(
+    client: &Client,
+    model: &str,
+    generation: &GenerationConfig,
+    chat: Chat,
+) -> Result<String> {
+    let api_key = koharu_secrets::get("openai")?.context("openai API key is not configured")?;
+    let user_content = if chat.images.is_empty() {
+        MessageContent::Text(chat.user)
+    } else {
+        let mut parts = vec![ContentPart::Text { text: chat.user }];
+        parts.extend(chat.images.into_iter().map(|url| ContentPart::ImageUrl {
+            image_url: ImageUrl { url },
+        }));
+        MessageContent::Parts(parts)
+    };
+    let body = ChatRequest {
+        model,
+        messages: [
+            Message {
+                role: "system",
+                content: MessageContent::Text(chat.system),
+            },
+            Message {
+                role: "user",
+                content: user_content,
+            },
+        ],
+        temperature: generation.temperature,
+        top_p: generation.top_p,
+        max_completion_tokens: generation.max_tokens,
+        frequency_penalty: generation.frequency_penalty,
+        presence_penalty: generation.presence_penalty,
+        reasoning_effort: generation
+            .reasoning
+            .map(|enabled| if enabled { "medium" } else { "none" }),
+        response_format: ResponseFormat {
+            kind: "json_schema",
+            json_schema: JsonSchema {
+                name: chat.schema_name,
+                strict: false,
+                schema: chat.schema,
+            },
+        },
+    };
+    let response: ChatResponse = send_json(
+        "openai",
+        client
+            .post(URL)
+            .bearer_auth(api_key.expose_secret())
+            .json(&body),
+    )
+    .await?;
+    Ok(response
+        .choices
+        .into_iter()
+        .next()
+        .context("OpenAI returned no choices")?
+        .message
+        .content
+        .context("OpenAI returned no message content")?)
 }
 
 #[derive(Serialize)]

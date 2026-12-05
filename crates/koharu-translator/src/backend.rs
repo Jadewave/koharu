@@ -31,10 +31,12 @@ pub struct TranslationRequest {
     pub context: Vec<TranslationContext>,
     pub image: Option<Arc<DynamicImage>>,
     /// One image per page when several pages are translated in one request, in page order.
-    /// Used by the local model instead of `image`.
+    /// Every model reads them instead of `image`.
     pub page_images: Vec<Arc<DynamicImage>>,
     /// For each segment, the index of its page among `page_images`. Empty for one page.
     pub segment_pages: Vec<usize>,
+    /// The summary of the whole work translated before this request, for context only.
+    pub story: Option<String>,
     /// For each segment, the words its notes decided for it (`None` where the notes give none).
     /// Empty when the page has no notes. The translation is held to them.
     pub pairs: Vec<Option<ExpectedPair>>,
@@ -62,6 +64,7 @@ impl TranslationRequest {
             image: None,
             page_images: Vec::new(),
             segment_pages: Vec::new(),
+            story: None,
             pairs: Vec::new(),
             speakers: false,
             drafts: Vec::new(),
@@ -100,6 +103,15 @@ impl TranslationRequest {
         self
     }
 
+    /// Gives the model the summary of the work translated before this request: who the
+    /// characters are, how they are related and what has happened, so that the pages of this
+    /// request are read in their place in the story.
+    #[must_use]
+    pub fn with_story(mut self, story: impl Into<String>) -> Self {
+        self.story = Some(story.into());
+        self
+    }
+
     /// The words the notes of the page decided for every segment (see `pairs`). `pairs` must
     /// have one entry for each segment, else it is ignored.
     #[must_use]
@@ -118,6 +130,16 @@ impl TranslationRequest {
             self.drafts = drafts;
         }
         self
+    }
+
+    /// The pictures sent with the request, in page order: one per page of a request of several
+    /// pages, else the image of the page.
+    pub(crate) fn images(&self) -> Vec<Arc<DynamicImage>> {
+        if self.page_images.is_empty() {
+            self.image.iter().cloned().collect()
+        } else {
+            self.page_images.clone()
+        }
     }
 
     /// Whether the segments come with a first translation.
@@ -263,6 +285,13 @@ pub(crate) fn encode_image_lossless(image: &DynamicImage) -> anyhow::Result<Stri
     let rgb = image.to_rgb8();
     let encoded = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height()).encode_lossless();
     Ok(format!("data:image/webp;base64,{}", STANDARD.encode(&*encoded)))
+}
+
+/// The base64 bytes of a picture made by `encode_image_lossless`, for the APIs that take the
+/// media type (`image/webp`) and the data apart.
+pub(crate) fn lossless_data(url: &str) -> anyhow::Result<&str> {
+    url.strip_prefix("data:image/webp;base64,")
+        .context("the picture is not a lossless WebP data URL")
 }
 
 /// One entry of the glossary built while translating: a name, a recurring term, a

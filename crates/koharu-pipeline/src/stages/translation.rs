@@ -12,7 +12,8 @@ use koharu_scene::{
     Translation,
 };
 use koharu_translator::{
-    AnalysisPage, PageAnalysis, Provider, TranslationRequest, Translator, needs_translation,
+    AnalysisPage, PageAnalysis, Provider, StoryLine, TranslationRequest, Translator,
+    needs_translation,
 };
 
 use crate::TranslationConfig;
@@ -21,15 +22,6 @@ use super::{StageInput, StageProcessor, finish, generation};
 
 const PRODUCER: &str = "dev.koharu.pipeline.translation";
 
-/// With a local vision model, up to this many consecutive pages can be translated in one
-/// request. It is 1: a page at a time. Three pages took an hour and a half on a CPU and
-/// translated worse; the pronouns the model chooses are kept page to page by the glossary
-/// instead (see `address::PairBook` in the translator, which locks a pair once the
-/// translations have confirmed it).
-const CLUSTER_PAGES: usize = 1;
-/// A request never carries more segments than this, which keeps its output within the limit.
-const CLUSTER_MAX_SEGMENTS: usize = 40;
-
 pub(super) struct Processor {
     config: TranslationConfig,
     translator: Translator,
@@ -37,9 +29,12 @@ pub(super) struct Processor {
     /// by text content: the source they were made from, and the translation. Each page takes
     /// its own when its turn comes.
     pending: Mutex<BTreeMap<EntityId, (String, String)>>,
-    /// What the vision models learned about each page before the translation began: the
+    /// What the analysis model learned about each page before the translation began: the
     /// notes the translation model reads with the page and the corrections of its OCR text.
     analysis: Mutex<BTreeMap<EntityId, PageAnalysis>>,
+    /// The summary of the pages translated in this run, brought up to date after every request
+    /// that carried pictures and sent with the next one (`context_summary_chars`).
+    story: Mutex<Option<String>>,
 }
 
 impl Processor {
@@ -49,7 +44,14 @@ impl Processor {
             translator,
             pending: Mutex::new(BTreeMap::new()),
             analysis: Mutex::new(BTreeMap::new()),
+            story: Mutex::new(None),
         }
+    }
+
+    fn story(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.story
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     fn analysis(&self) -> std::sync::MutexGuard<'_, BTreeMap<EntityId, PageAnalysis>> {
@@ -69,10 +71,11 @@ impl Processor {
         self.config.model.provider == koharu_translator::Provider::Local
     }
 
-    /// Lets the vision models of the analysis read every page (picture and OCR text) before
-    /// any page is translated: they write the glossary of the whole work and the notes for
-    /// every page. Returns whether any page was read; a failure never fails the run, the pages
-    /// are then translated as they were without it.
+    /// Lets the analysis model the user chose read every page (picture and OCR text) before any
+    /// page is translated: it writes the glossary of the whole work and the notes for every
+    /// page. With no analysis model chosen nothing is read here, and the translation model reads
+    /// each page itself. Returns whether any page was read; a failure never fails the run, the
+    /// pages are then translated as they were without it.
     pub(super) async fn analyze_work(
         &self,
         project: &str,
@@ -81,11 +84,12 @@ impl Processor {
     ) -> bool {
         // A new run: whatever an earlier run left over is stale, and the tokens are counted anew.
         self.pending().clear();
+        *self.story() = None;
         self.analysis().clear();
         self.translator.reset_token_usage();
-        if !self.translator.analysis_enabled() {
+        let Some(selection) = self.config.analysis.as_ref() else {
             return false;
-        }
+        };
         let mut order = Vec::new();
         let mut pages = Vec::new();
         for input in &inputs {
@@ -129,7 +133,7 @@ impl Processor {
         }
         match self
             .translator
-            .analyze_work(project, self.config.target_language, &pages, stop)
+            .analyze_work(project, self.config.target_language, selection, &pages, stop)
             .await
         {
             Ok(results) => {
@@ -249,8 +253,9 @@ impl StageProcessor for Processor {
 }
 
 impl Processor {
-    /// Translates the current page, together with the next ones when the local vision model
-    /// can take them: the pages go to the model as one scene, each with its image. The
+    /// Translates the current page, together with the next ones when `batch_pages` asks for
+    /// them and the model sees the pages: the pages go to the model as one scene, each with its
+    /// image. The
     /// translations of the later pages are kept in `pending`; those of the current page are
     /// returned.
     async fn translate_pages(
@@ -321,7 +326,6 @@ impl Processor {
         }
         let with_images = !images.is_empty();
         if with_images
-            && local
             && input.entities.is_none()
             && input.region.is_none()
             && let Some(order) = input.pages.as_deref()
@@ -329,7 +333,7 @@ impl Processor {
         {
             let mut total = current.translatable().len();
             for &page in &order[position + 1..] {
-                if pages.len() >= CLUSTER_PAGES || total >= CLUSTER_MAX_SEGMENTS {
+                if pages.len() >= self.config.batch_pages || total >= self.config.max_segments {
                     break;
                 }
                 let texts = page_texts(input, page, |entity| {
@@ -339,7 +343,7 @@ impl Processor {
                 if count == 0 {
                     continue;
                 }
-                if total + count > CLUSTER_MAX_SEGMENTS {
+                if total + count > self.config.max_segments {
                     break;
                 }
                 let Some(image) = input.images.get(&input.scene, page, "source").await? else {
@@ -405,8 +409,12 @@ impl Processor {
         if !instructions.is_empty() {
             request = request.with_instructions(instructions);
         }
+        if with_images && let Some(story) = self.story().clone() {
+            request = request.with_story(story);
+        }
+        let round_images = marked.clone();
         if with_images {
-            request = if local {
+            request = if local || marked.len() > 1 {
                 request.with_pages(marked, segment_pages)
             } else if let Some(image) = marked.into_iter().next() {
                 request.with_image(image)
@@ -432,17 +440,51 @@ impl Processor {
 
         let mut translated = translated.into_iter();
         let mut own = BTreeMap::new();
-        let mut pending = self.pending();
-        for (index, texts) in pages.iter().enumerate() {
-            for target in texts.translatable() {
-                let Some(text) = translated.next() else {
-                    break;
-                };
-                let (content, source) = &texts.targets[target];
-                if index == 0 {
-                    own.insert(*content, text);
-                } else {
-                    pending.insert(*content, (source.clone(), text));
+        let mut round = Vec::new();
+        {
+            let mut pending = self.pending();
+            for (index, texts) in pages.iter().enumerate() {
+                for target in texts.translatable() {
+                    let Some(text) = translated.next() else {
+                        break;
+                    };
+                    let (content, source) = &texts.targets[target];
+                    round.push(StoryLine {
+                        page: index,
+                        id: round.len(),
+                        source: source.clone(),
+                        translation: text.clone(),
+                    });
+                    if index == 0 {
+                        own.insert(*content, text);
+                    } else {
+                        pending.insert(*content, (source.clone(), text));
+                    }
+                }
+            }
+        }
+        // The summary of the work is brought up to date with the pages just translated, for the
+        // next request to be sent with. A failure keeps the summary of before: it is a help, and
+        // the translation is made without it.
+        if with_images && self.config.context_summary_chars > 0 {
+            let previous = self.story().clone();
+            match self
+                .translator
+                .summarize_story(
+                    &self.config.model,
+                    self.config.generation,
+                    self.config.target_language,
+                    previous.as_deref(),
+                    &round_images,
+                    &round,
+                    self.config.context_summary_chars,
+                )
+                .await
+            {
+                Ok(Some(story)) => *self.story() = Some(story),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "could not update the summary of the work; keeping the earlier one");
                 }
             }
         }

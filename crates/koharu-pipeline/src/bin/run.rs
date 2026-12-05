@@ -71,10 +71,14 @@ enum OcrChoice {
     PaddleOcrVl1_6,
     #[value(name = "manga-ocr")]
     MangaOcr,
+    #[value(name = "manga-ocr-ar")]
+    MangaOcrAr,
     #[value(name = "baberu-ocr")]
     BaberuOcr,
     #[value(name = "hayai-ocr")]
     HayaiOcr,
+    #[value(name = "hayai-ocr-v2.7")]
+    HayaiOcrV27,
     #[value(name = "pp-ocrv6-manga")]
     PpOcrV6Manga,
 }
@@ -104,8 +108,10 @@ impl Arguments {
             ocr: match self.ocr {
                 OcrChoice::PaddleOcrVl1_6 => OcrModel::PaddleOcrVl1_6,
                 OcrChoice::MangaOcr => OcrModel::MangaOcr,
+                OcrChoice::MangaOcrAr => OcrModel::MangaOcrAr,
                 OcrChoice::BaberuOcr => OcrModel::BaberuOcr,
                 OcrChoice::HayaiOcr => OcrModel::HayaiOcr,
+                OcrChoice::HayaiOcrV27 => OcrModel::HayaiOcrV27,
                 OcrChoice::PpOcrV6Manga => OcrModel::PpOcrV6Manga,
             },
             translation: TranslationConfig {
@@ -117,6 +123,10 @@ impl Arguments {
                     reasoning: true,
                 },
                 generation: GenerationConfig::default(),
+                analysis: None,
+                batch_pages: 1,
+                context_summary_chars: 1500,
+                max_segments: 40,
                 target_language: self.target_language,
                 instructions: self.translation_instructions.clone(),
             },

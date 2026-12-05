@@ -8,7 +8,7 @@ use koharu_secrets::ExposeSecret;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use super::send_json;
+use super::{Chat, send_json};
 use crate::{
     GenerationConfig, Model, Provider, Result, TranslationRequest, backend::encode_image, prompt,
 };
@@ -62,7 +62,7 @@ pub(super) async fn translate(
         model,
         max_tokens: generation.max_tokens.unwrap_or(8192),
         system: &system,
-        messages: [Message::user(&user, request.image.as_deref())?],
+        messages: [Message::user(&user, &request.images())?],
         temperature: generation.temperature,
         thinking: generation.reasoning.map(|enabled| ThinkingConfig {
             kind: if enabled { "adaptive" } else { "disabled" },
@@ -89,6 +89,60 @@ pub(super) async fn translate(
         .find_map(|block| (block.kind == "text").then_some(block.text).flatten())
         .context("Claude returned no text content")?;
     Ok(prompt::translations("claude", &text, &request.segments)?)
+}
+
+/// Asks the model for a JSON answer: the analysis of the work. Its pictures are the lossless
+/// WebP pages of the analysis.
+pub(super) async fn chat_json(
+    client: &Client,
+    model: &str,
+    generation: &GenerationConfig,
+    chat: Chat,
+) -> Result<String> {
+    let api_key = koharu_secrets::get("claude")?.context("claude API key is not configured")?;
+    let mut content = vec![ContentBlock::Text { text: &chat.user }];
+    for picture in &chat.images {
+        content.push(ContentBlock::Image {
+            source: ImageSource {
+                kind: "base64",
+                media_type: "image/webp",
+                data: crate::backend::lossless_data(picture)?.to_owned(),
+            },
+        });
+    }
+    let body = Request {
+        model,
+        max_tokens: generation.max_tokens.unwrap_or(8192),
+        system: &chat.system,
+        messages: [Message {
+            role: "user",
+            content,
+        }],
+        temperature: generation.temperature,
+        thinking: generation.reasoning.map(|enabled| ThinkingConfig {
+            kind: if enabled { "adaptive" } else { "disabled" },
+        }),
+        output_config: OutputConfig {
+            format: JsonOutputFormat {
+                kind: "json_schema",
+                schema: chat.schema.clone(),
+            },
+        },
+    };
+    let response: Response = send_json(
+        "claude",
+        client
+            .post(URL)
+            .header("x-api-key", api_key.expose_secret())
+            .header("anthropic-version", "2023-06-01")
+            .json(&body),
+    )
+    .await?;
+    Ok(response
+        .content
+        .into_iter()
+        .find_map(|block| (block.kind == "text").then_some(block.text).flatten())
+        .context("Claude returned no text content")?)
 }
 
 #[derive(Serialize)]
@@ -129,9 +183,9 @@ struct Message<'a> {
 }
 
 impl<'a> Message<'a> {
-    fn user(text: &'a str, image: Option<&image::DynamicImage>) -> anyhow::Result<Self> {
+    fn user(text: &'a str, images: &[std::sync::Arc<image::DynamicImage>]) -> anyhow::Result<Self> {
         let mut content = vec![ContentBlock::Text { text }];
-        if let Some(image) = image {
+        for image in images {
             content.push(ContentBlock::Image {
                 source: ImageSource {
                     kind: "base64",
@@ -214,7 +268,11 @@ mod tests {
     #[test]
     fn serializes_text_and_base64_image_blocks() {
         let message =
-            Message::user("translate", Some(&image::DynamicImage::new_rgb8(1, 1))).unwrap();
+            Message::user(
+            "translate",
+            &[std::sync::Arc::new(image::DynamicImage::new_rgb8(1, 1))],
+        )
+        .unwrap();
         let value = serde_json::to_value(message).unwrap();
         assert_eq!(value["content"][0]["type"], "text");
         assert_eq!(value["content"][1]["type"], "image");
@@ -228,7 +286,7 @@ mod tests {
             model: "claude-opus-4-8",
             max_tokens: 1024,
             system: "system",
-            messages: [Message::user("translate", None).unwrap()],
+            messages: [Message::user("translate", &[]).unwrap()],
             temperature: None,
             thinking: Some(ThinkingConfig { kind: "adaptive" }),
             output_config: OutputConfig {

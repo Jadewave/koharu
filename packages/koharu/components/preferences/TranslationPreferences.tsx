@@ -5,8 +5,10 @@ import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ModelPicker } from '@/components/controls/ModelPicker'
+import { AnalysisPreferences } from '@/components/preferences/AnalysisPreferences'
 import { GenerationPreferences } from '@/components/preferences/GenerationPreferences'
 import {
+  NumberField,
   PreferencePage,
   PreferenceRow,
   PreferenceSection,
@@ -108,7 +110,52 @@ export function TranslationPreferences({
             </PopoverContent>
           </Popover>
         </PreferenceRow>
+        <PreferenceRow
+          title={t('settings.translation.batchPages')}
+          description={t('settings.translation.batchPagesDescription')}
+        >
+          <NumberField
+            label={t('settings.translation.batchPages')}
+            value={value.batch_pages}
+            min={1}
+            step={1}
+            onChange={(batch_pages) => onChange({ ...value, batch_pages: batch_pages ?? 1 })}
+          />
+        </PreferenceRow>
+        <PreferenceRow
+          title={t('settings.translation.contextSummaryChars')}
+          description={t('settings.translation.contextSummaryCharsDescription')}
+        >
+          <NumberField
+            label={t('settings.translation.contextSummaryChars')}
+            value={value.context_summary_chars}
+            min={0}
+            step={100}
+            onChange={(context_summary_chars) =>
+              onChange({ ...value, context_summary_chars: context_summary_chars ?? 0 })
+            }
+          />
+        </PreferenceRow>
+        <PreferenceRow
+          title={t('settings.translation.maxSegments')}
+          description={t('settings.translation.maxSegmentsDescription')}
+        >
+          <NumberField
+            label={t('settings.translation.maxSegments')}
+            value={value.max_segments}
+            min={1}
+            step={1}
+            onChange={(max_segments) => onChange({ ...value, max_segments: max_segments ?? 40 })}
+          />
+        </PreferenceRow>
       </PreferenceSection>
+
+      <AnalysisPreferences
+        value={value.analysis}
+        modelChoices={modelChoices}
+        providers={providers}
+        onChange={(analysis) => onChange({ ...value, analysis })}
+      />
 
       <GenerationPreferences
         value={value.generation}

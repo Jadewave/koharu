@@ -1,25 +1,28 @@
 //! Reading a work with a vision model before it is translated.
 //!
-//! A vision model on an OpenAI-compatible server (the one of `providers.openai_compatible`)
-//! looks at the pages together with the text OCR read from them. It tells the translation
-//! model, which never sees the pictures, everything that depends on them: who speaks to whom,
-//! how old they are and how they talk, which words they use for themselves and for each other,
-//! and where OCR misread the text. It also writes a rough translation of every line, which
-//! fixes those words before the final translation is made. The result is a glossary of the whole
-//! work (merged into the glossary every model follows) and, for every page, the notes and the
-//! drafts the translation model reads with that page.
+//! The model is the one the user chose for the analysis in the translation settings: any local
+//! model or any hosted provider (see `AnalysisSelection`). With none chosen there is no
+//! analysis, and the translation model alone reads the page, with the vision and reasoning
+//! switches of the translation settings. The chosen model looks at the pages together with the
+//! text OCR read from them. It tells the translation model, which never sees the pictures,
+//! everything that depends on them: who speaks to whom, how old they are and how they talk,
+//! which words they use for themselves and for each other, and where OCR misread the text. It
+//! also writes a rough translation of every line, which fixes those words before the final
+//! translation is made. The result is a glossary of the whole work (merged into the glossary
+//! every model follows) and, for every page, the notes and the drafts the translation model
+//! reads with that page.
 //!
-//! The pages go to the model in windows of `batch_pages` pages, one request each. A page is the
+//! The pages go to the model in windows of `AnalysisSelection::batch_pages` pages, one request
+//! each. A page is the
 //! cleaned page (the lettering erased, a red box with the number of the OCR line where each
 //! line stood), encoded as lossless WebP, followed in the prompt by its OCR text. The first
 //! `overlap_pages` pages of a window are the last pages of the window before it: they are sent
 //! again as context only, with what was read of them, so that a conversation that crosses the
 //! end of a window is not cut and a character keeps the same label.
 //!
-//! The models are tried in the order of `analysis.models`: when one fails or refuses a window,
-//! the next one reads the pages the first did not. A model that the server does not know or
-//! does not let the user call is skipped for the rest of the run. A page that no model could
-//! read is translated the way it was before, without notes.
+//! A model that the server does not know or does not let the user call ends the analysis: the
+//! pages are then translated the way they were before, without notes. So is a page the model
+//! could not read.
 //!
 //! Once every page is read, the pairs of words of every direction are settled by the number of
 //! lines that used them (see `settle`), without another model.
@@ -30,13 +33,14 @@ use anyhow::{Context, anyhow, ensure};
 use image::DynamicImage;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use specta::Type;
 
 mod settle;
 
 use crate::{
-    Error, GenerationConfig, Language, Translator,
+    Error, GenerationConfig, Language, ModelSelection, Provider, ProvidersConfig, Translator,
     backend::{ExpectedPair, GlossaryEntry, encode_image_lossless, shrink_to},
-    remote,
+    remote, script_guard,
 };
 
 /// The configuration section: `[analysis]`.
@@ -54,24 +58,33 @@ const BIBLE_PROMPT_CHARS: usize = 6000;
 /// generous: a crowded page still has a note for every line.
 const INSTRUCTIONS_CHARS: usize = 9000;
 
-/// `[analysis]` of the configuration file.
+/// The model that reads the pages of the analysis, as the user chose it in the translation
+/// settings. Any model of the picker can read: local, or hosted by any provider.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Type)]
+pub struct AnalysisSelection {
+    pub model: ModelSelection,
+    /// Whether the model is sent the pictures of the pages. Off: it reads the OCR text only,
+    /// which is what a model without vision can do.
+    pub vision: bool,
+    /// Whether the model thinks while it reads a page. Slower, and it needs `max_tokens` to be
+    /// large.
+    pub reasoning: bool,
+    /// How many pages (pictures) one request carries, the pages repeated from the window before
+    /// it included. A local model has a limited context: give it fewer pages.
+    pub batch_pages: usize,
+}
+
+/// `[analysis]` of the configuration file: how the pages are read and what the final
+/// translation uses. Which model reads them is chosen in the translation settings, not here.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnalysisConfig {
-    /// Reads the work with the vision models below when the OpenAI-compatible provider has
-    /// a server of its own (not the local default). Set to false to turn it off.
-    pub enabled: bool,
-    /// The models that read the pages, in the order they are tried for every window of pages.
-    pub models: Vec<AnalysisModel>,
-    /// How many pages (pictures) one request carries, the pages repeated from the window before
-    /// it included.
-    pub batch_pages: usize,
     /// How many of the last pages of a window are sent again with the next one, as context
     /// only. The pages are never all context: a window has at least one page of its own.
     pub overlap_pages: usize,
     /// Translates every page again after the analysis (see `polish`): the first model of
     /// `translate_models` that answers writes the final translation. Off: the model the user
-    /// chose (the local one) writes it from the notes and the drafts of the vision model.
+    /// chose writes it from the notes and the drafts of the analysis model.
     pub translate: bool,
     /// The models that write the final translation of a page, in the order they are tried. They
     /// are sent the whole page picture, the notes, the draft and the story of the work.
@@ -85,22 +98,16 @@ pub struct AnalysisConfig {
     pub translate_temperature: f32,
     /// The size of the story of the work sent with every page, in characters.
     pub story_chars: usize,
-    /// Lets the models think while they read a page. Slower and it needs `max_tokens` to be
-    /// large. Off by default.
-    pub reasoning: bool,
+    /// The most tokens the analysis model may answer one window with, thinking included.
     pub max_tokens: u32,
     /// The longest side of a page picture that is sent, in pixels.
     pub image_max_dimension: u32,
 }
 
-/// The DeepSeek model of the analysis.
+/// The DeepSeek model of the final translation.
 const DEEPSEEK: &str = "deepseek-ai/deepseek-v4.1-flash";
-/// The vision model of the analysis.
-const NEMOTRON_VL: &str = "nvidia/nemotron-3.5-super-vl-120b-a12b";
-/// The small vision model that reads a window when the large one cannot.
-const NEMOTRON_BOLT: &str = "nvidia/nemotron-3.5-bolt-e4b";
 
-/// A model of the analysis chain.
+/// A model of the chain that writes the final translation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AnalysisModel {
     pub model: String,
@@ -108,7 +115,7 @@ pub struct AnalysisModel {
     /// vision, which then only reads the text.
     #[serde(default = "yes")]
     pub vision: bool,
-    /// Lets this model think while it reads a page. Unset: follows `[analysis] reasoning`.
+    /// Lets this model think while it writes. Unset: follows `translate_reasoning`.
     #[serde(default)]
     pub reasoning: Option<bool>,
 }
@@ -119,25 +126,20 @@ const fn yes() -> bool {
 
 impl Default for AnalysisConfig {
     fn default() -> Self {
-        let model = |name: &str, reasoning: Option<bool>| AnalysisModel {
-            model: name.to_owned(),
-            vision: true,
-            reasoning,
-        };
         Self {
-            enabled: true,
-            models: vec![model(NEMOTRON_VL, None), model(NEMOTRON_BOLT, None)],
-            batch_pages: 12,
             overlap_pages: 2,
-            // The vision models only read and draft: the model the user chose writes the final
+            // The analysis model only reads and drafts: the model the user chose writes the final
             // translation. DeepSeek does it, without thinking, when `translate` is turned on.
             translate: false,
-            translate_models: vec![model(DEEPSEEK, Some(false))],
+            translate_models: vec![AnalysisModel {
+                model: DEEPSEEK.to_owned(),
+                vision: true,
+                reasoning: Some(false),
+            }],
             translate_reasoning: false,
             translate_max_tokens: 16384,
             translate_temperature: 0.4,
             story_chars: 4000,
-            reasoning: false,
             // A window of twelve pages is answered with the notes and the draft of every line:
             // roughly one to two thousand tokens a page. A model that loops (it wrote the same
             // phrase until the limit) is cut off at the limit.
@@ -293,6 +295,10 @@ struct Line {
     /// What in the text shows the register: 一人称 and 二人称 words, sentence endings, honorifics.
     #[serde(deserialize_with = "lenient_string")]
     cues: String,
+    /// Who a third-person pronoun (他, 她, 它, あの人, 그녀) or a dropped subject of the line stands
+    /// for, when the line has one; empty otherwise.
+    #[serde(deserialize_with = "lenient_string")]
+    refers_to: String,
     /// Why the line uses other words than the usual pair of its direction (a quarrel, a taunt,
     /// tenderness, a pretence); empty for a line that follows its direction.
     #[serde(deserialize_with = "lenient_string")]
@@ -370,6 +376,45 @@ struct PageOutput {
     /// What happens on the page, for whoever reads only the summaries of the story.
     #[serde(deserialize_with = "lenient_string")]
     summary: String,
+}
+
+impl PageOutput {
+    /// Makes what the model wrote fit a target language that does not use Han, kana or hangul.
+    ///
+    /// A model that reads a Japanese page copies what it sees into the words it picks for "I"
+    /// and "you" (`yuu君`, `rioちゃん`), into its drafts and into the renderings of its terms.
+    /// The translation is held to those words, so they would reach the text of the balloons,
+    /// and a balloon with kana in it is laid out as vertical Japanese. The honorifics after a
+    /// Latin name become `-kun`, `-chan`, ...; a word of address that still holds such a
+    /// character is dropped (the translation then chooses the words) and so is a term whose
+    /// rendering does. What the model quoted from the page (`text`, `cues`) is not touched.
+    /// Returns how many fields were rewritten.
+    fn scrub_foreign_script(&mut self) -> usize {
+        fn rewrite(field: &mut String, fixed: impl FnOnce(&str) -> String) -> usize {
+            if !script_guard::has_cjk(field) {
+                return 0;
+            }
+            let fixed = fixed(field.as_str());
+            *field = fixed;
+            1
+        }
+        let mut changed = 0;
+        for line in &mut self.lines {
+            changed += rewrite(&mut line.self_word, script_guard::address_word);
+            changed += rewrite(&mut line.you, script_guard::address_word);
+            changed += rewrite(&mut line.draft, script_guard::latinize_honorifics);
+        }
+        for character in &mut self.characters {
+            for relationship in &mut character.relationships {
+                changed += rewrite(&mut relationship.self_word, script_guard::address_word);
+                changed += rewrite(&mut relationship.you, script_guard::address_word);
+            }
+        }
+        for term in &mut self.terms {
+            changed += rewrite(&mut term.target, script_guard::address_word);
+        }
+        changed
+    }
 }
 
 /// What the model answers for a window: what it learned about the people and the terms of all
@@ -454,7 +499,7 @@ fn schema(pages: &[(usize, usize)]) -> Value {
                             "enum": numbers,
                             "description": "The number of the page, as listed."
                         },
-                        "scene": text("One or two sentences: where, when and what happens on this page."),
+                        "scene": text("One or two sentences: where, when and what happens on this page. Describe what the picture shows; do not infer where people are or what they do from what the lines say about them."),
                         "page_note": text("What the translator must remember on this page: who is who (by sex, age and look, not by name), what to avoid."),
                         "lines": {
                             "type": "array",
@@ -480,6 +525,7 @@ fn schema(pages: &[(usize, usize)]) -> Value {
                                     "you": text("The word the speaker uses for the listener (the plural for a group)."),
                                     "tone": text("Two or three words."),
                                     "cues": text("What in the text shows the register: I/you words, endings, honorifics."),
+                                    "refers_to": text("Who each third-person pronoun (he, she, they, 他, 她, あの人) or dropped subject of the line stands for, as 'she = the teacher'; empty when there is none."),
                                     "exception": text("Why this line needs other words than the usual pair of its direction; empty otherwise."),
                                     "draft": text("The translation of `text` into the target language, written with the words chosen in self and you; empty for a line with nothing to translate.")
                                 },
@@ -541,6 +587,10 @@ chosen from age, sex, rank, closeness and manner of speaking.
 lettering, the punctuation and the story.
 - cues: what in the text of the line shows the register: the words for I and you (俺, 僕, 私, \
 あたし, お前, 君, あなた), the ending (です/ます, だ, ぜ, わ, ～なさい), the honorific, the title.
+- refers_to: for every third-person pronoun (他, 她, 它, 彼, 彼女, あの人, 그, 그녀) or dropped \
+subject of the line, say who it stands for, by name or by description, as 'she = the teacher'. \
+Decide it from the story and from what the line says about that person, not only from who is \
+drawn nearby or was named in the line before. Empty for a line with none.
 - exception: empty for a line that follows the usual words of its direction. Otherwise the \
 reason in a few words (quarrel, taunt, threat, tenderness, pretence, a talk to a child, quoting \
 someone), and then self and you are the words that this line needs.
@@ -754,7 +804,7 @@ the pages you answer for. Do not answer for them."
     prompt
 }
 
-fn json_object(text: &str) -> Option<&str> {
+pub(crate) fn json_object(text: &str) -> Option<&str> {
     let text = text.trim();
     if text.starts_with('{') && serde_json::from_str::<Value>(text).is_ok() {
         return Some(text);
@@ -1281,6 +1331,7 @@ struct AnalyzedLine {
     listener_basis: String,
     audience: String,
     cues: String,
+    refers_to: String,
     exception: String,
     /// The first translation of the line, by the model that saw the page.
     draft: String,
@@ -1339,6 +1390,7 @@ impl PageAnalysis {
                 listener_basis: line.listener_basis.clone(),
                 audience: line.audience.clone(),
                 cues: clip(&line.cues, 80),
+                refers_to: clip(&line.refers_to, 80),
                 exception: clip(&line.exception, 60),
                 draft: clip(&line.draft, 800),
                 speaker_who: String::new(),
@@ -1562,6 +1614,9 @@ the segments.",
             if !line.tone.is_empty() {
                 let _ = write!(entry, "; tone: {}", line.tone);
             }
+            if !line.refers_to.is_empty() {
+                let _ = write!(entry, "; refers to: {}", line.refers_to);
+            }
             if !line.exception.is_empty() {
                 let _ = write!(entry, "; differs from their usual words: {}", line.exception);
             }
@@ -1592,29 +1647,14 @@ the segments.",
 // Reading the work.
 
 impl Translator {
-    /// Whether the work is read by the vision models before it is translated: it is turned on
-    /// in `[analysis]` and the OpenAI-compatible provider has a server of its own.
-    #[must_use]
-    pub fn analysis_enabled(&self) -> bool {
-        let Ok(config) = analysis_config() else {
-            return false;
-        };
-        if !config.enabled || config.models.is_empty() {
-            return false;
-        }
-        let Ok(providers) = self.providers.read() else {
-            return false;
-        };
-        !remote::is_loopback(providers.openai_compatible.base_url.as_ref())
-    }
-
-    /// Reads every page with the vision models (see the module). Returns the analysis of every
-    /// page, `None` for a page no model could read, and merges what was learned about the whole
-    /// work into the glossary.
+    /// Reads every page with the model the user chose (see the module). Returns the analysis of
+    /// every page, `None` for a page the model could not read, and merges what was learned about
+    /// the whole work into the glossary.
     pub async fn analyze_work(
         &self,
         project: &str,
         language: Language,
+        selection: &AnalysisSelection,
         pages: &[AnalysisPage],
         stop: impl Fn() -> bool + Send + Sync,
     ) -> anyhow::Result<Vec<Option<PageAnalysis>>> {
@@ -1624,16 +1664,29 @@ impl Translator {
             .read()
             .map_err(|_| anyhow!("provider configuration lock is poisoned"))?
             .clone();
+        // What the model cannot do is left out of the request (see `for_model`), as it is for the
+        // translation.
         let generation = GenerationConfig {
             temperature: Some(0.3),
             top_p: Some(0.95),
             max_tokens: Some(config.max_tokens),
-            reasoning: Some(config.reasoning),
+            reasoning: Some(selection.reasoning),
+            vision: Some(selection.vision),
             ..GenerationConfig::default()
-        };
+        }
+        .for_model(&selection.model);
+        // Pictures go only to a model that reads them: the prompt says so too.
+        let vision = generation.vision == Some(true);
+        let model_name = selection
+            .model
+            .model
+            .clone()
+            .unwrap_or_else(|| selection.model.provider.to_string());
         let system = system_prompt(language);
         let mut bible = Bible::default();
-        let mut dead: HashSet<String> = HashSet::new();
+        // The server refused the model (unknown, or not allowed to be called): asking again for
+        // the next window would be refused too.
+        let mut refused = false;
         let mut results: Vec<Option<PageAnalysis>> = (0..pages.len()).map(|_| None).collect();
         let usage_before = remote::token_usage();
 
@@ -1646,18 +1699,12 @@ impl Translator {
                 break;
             }
             let (context, own) =
-                window(next, pages.len(), config.batch_pages, config.overlap_pages);
+                window(next, pages.len(), selection.batch_pages.max(1), config.overlap_pages);
             let context: Vec<usize> = context.collect();
             next = own.end;
-            // The pages of the window no model has read yet.
+            // The pages of the window the model has not read yet.
             let mut pending: Vec<usize> = own.collect();
-            for entry in &config.models {
-                if pending.is_empty() {
-                    break;
-                }
-                if dead.contains(&entry.model) {
-                    continue;
-                }
+            if !refused {
                 let expected: Vec<(usize, usize)> = pending
                     .iter()
                     .map(|&index| (index + 1, pages[index].segments.len()))
@@ -1678,12 +1725,12 @@ impl Translator {
                         &listed(&context, true),
                         &listed(&pending, false),
                         &bible,
-                        entry.vision,
+                        vision,
                     )
                 };
                 // The pictures go in the order the pages are listed; with `vision` off there is
                 // none and the model reads the text only.
-                let images: Vec<String> = if entry.vision {
+                let images: Vec<String> = if vision {
                     context
                         .iter()
                         .chain(&pending)
@@ -1699,7 +1746,7 @@ impl Translator {
                     pages = pending.len(),
                     context = context.len(),
                     images = images.len(),
-                    model = %entry.model,
+                    model = %model_name,
                     "sending pages to the analysis model"
                 );
                 let chat = remote::Chat {
@@ -1709,28 +1756,36 @@ impl Translator {
                     schema_name: "manga_pages_analysis",
                     schema: schema(&expected),
                 };
-                let generation = GenerationConfig {
-                    reasoning: Some(entry.reasoning.unwrap_or(config.reasoning)),
-                    ..generation
-                };
-                let attempt = remote::chat_json(&self.client, &providers, &entry.model, &generation, chat)
+                let attempt = self
+                    .chat_json(&providers, &selection.model, &generation, chat)
                     .await
                     .map_err(|error| {
                         if matches!(&error, Error::Api { status, .. } if matches!(*status, 401 | 403 | 404)) {
-                            dead.insert(entry.model.clone());
+                            refused = true;
                         }
                         anyhow::Error::from(error)
                     })
                     .and_then(|text| parse_batch(&text, &expected));
                 match attempt {
                     Ok(outputs) => {
-                        for (number, output) in outputs {
+                        for (number, mut output) in outputs {
                             let index = number - 1;
+                            if !language.uses_cjk() {
+                                let scrubbed = output.scrub_foreign_script();
+                                if scrubbed > 0 {
+                                    tracing::warn!(
+                                        page = number,
+                                        model = %model_name,
+                                        scrubbed,
+                                        "the analysis wrote Han, kana or hangul into the words of address, the drafts or the terms; they were rewritten for the target language"
+                                    );
+                                }
+                            }
                             bible.merge_output(&output);
                             let analysis = PageAnalysis::new(&output, &pages[index].segments, &bible);
                             tracing::info!(
                                 page = number,
-                                model = %entry.model,
+                                model = %model_name,
                                 corrections = analysis.corrections(),
                                 "page analysed"
                             );
@@ -1739,23 +1794,23 @@ impl Translator {
                         }
                         if !pending.is_empty() {
                             tracing::warn!(
-                                model = %entry.model,
+                                model = %model_name,
                                 unread = pending.len(),
-                                "analysis model left pages unread; trying the next one"
+                                "analysis model left pages unread"
                             );
                         }
                     }
                     Err(error) => tracing::warn!(
                         first,
                         last,
-                        model = %entry.model,
+                        model = %model_name,
                         error = %format!("{error:#}"),
-                        "analysis model could not read the pages; trying the next one"
+                        "analysis model could not read the pages"
                     ),
                 }
             }
             for index in pending {
-                tracing::warn!(page = index + 1, "no analysis model could read the page");
+                tracing::warn!(page = index + 1, "the analysis model could not read the page");
             }
         }
 
@@ -1818,6 +1873,23 @@ impl Translator {
             "analysis finished"
         );
         Ok(results)
+    }
+
+    /// Asks the model of the analysis for a JSON answer. A local model is loaded into the slot
+    /// of the translation model and answers on this machine; any other provider is sent the
+    /// request through its own API.
+    pub(crate) async fn chat_json(
+        &self,
+        providers: &ProvidersConfig,
+        selection: &ModelSelection,
+        generation: &GenerationConfig,
+        chat: remote::Chat,
+    ) -> crate::Result<String> {
+        if selection.provider == Provider::Local {
+            let local = self.local(selection).await?;
+            return local.chat_json(chat, *generation).await;
+        }
+        remote::chat_json(&self.client, providers, selection, generation, chat).await
     }
 }
 
@@ -2096,25 +2168,21 @@ mod tests {
     }
 
     #[test]
-    fn the_default_chain_is_the_large_vision_model_then_the_small_one() {
+    fn the_defaults_name_no_model_for_the_analysis() {
         let config = AnalysisConfig::default();
-        assert!(config.models.iter().all(|model| model.vision));
-        assert_eq!(config.models.len(), 2);
-        assert_eq!(config.models[0].model, NEMOTRON_VL);
-        assert_eq!(config.models[1].model, NEMOTRON_BOLT);
-        assert_eq!((config.batch_pages, config.overlap_pages), (12, 2));
-        // The vision models only draft: the model the user chose translates, and DeepSeek takes
+        assert_eq!(config.overlap_pages, 2);
+        // The analysis model only drafts: the model the user chose translates, and DeepSeek takes
         // over only when `translate` is turned on.
         assert!(!config.translate);
         assert_eq!(config.translate_models[0].model, DEEPSEEK);
         assert_eq!(config.translate_models[0].reasoning, Some(false));
-        // A file written for the panels of a page is still read; those settings are gone.
+        // A file written for an older version is still read: the settings that are gone (the
+        // chain of analysis models is chosen in the translation settings now) are ignored.
         let parsed: AnalysisConfig = serde_json::from_str(
-            r#"{"models": [{"model": "a/b", "panels": true}], "panel_max_dimension": 800, "right_to_left": false}"#,
+            r#"{"models": [{"model": "a/b"}], "enabled": false, "reasoning": true, "overlap_pages": 5}"#,
         )
         .unwrap();
-        assert!(parsed.enabled && parsed.models.len() == 1 && parsed.models[0].vision);
-        assert_eq!(parsed.batch_pages, 12);
+        assert_eq!(parsed.overlap_pages, 5);
     }
 
     #[test]
@@ -2407,5 +2475,37 @@ mod tests {
         assert!(
             crate::polish::polish_request(&analysis, &sources(&["x"]), Language::Vietnamese, None, "", None).is_none()
         );
+    }
+
+    #[test]
+    fn japanese_honorifics_in_the_words_of_the_model_are_written_for_the_target_language() {
+        let answer = r#"{
+            "characters": [{"name": "Sasaki", "relationships": [{"with": "Rio", "self": "tôi", "you": "rioさん"}]}],
+            "terms": [
+                {"kind": "name", "source": "りお", "target": "Rioちゃん"},
+                {"kind": "term", "source": "客", "target": "客"}
+            ],
+            "lines": [
+                {"id": 0, "kind": "speech", "text": "りおちゃん", "speaker": "Customer", "listener": "Rio",
+                 "self": "tôi", "you": "riocちゃん", "cues": "ちゃん", "draft": "Rioちゃん, đừng mà"},
+                {"id": 1, "kind": "speech", "text": "お前", "speaker": "Customer", "listener": "Rio",
+                 "self": "お前", "you": "yuu君"}
+            ]
+        }"#;
+        let mut output = parse_page(answer, 2).unwrap();
+        // you + draft, self + you, the relationship, the two terms.
+        assert_eq!(output.scrub_foreign_script(), 7);
+        assert_eq!(output.lines[0].you, "rioc-chan");
+        assert_eq!(output.lines[0].draft, "Rio-chan, đừng mà");
+        assert_eq!(output.lines[0].self_word, "tôi");
+        assert_eq!(output.lines[1].self_word, "", "a Japanese pronoun is no word of Vietnamese");
+        assert_eq!(output.lines[1].you, "yuu-kun");
+        assert_eq!(output.characters[0].relationships[0].you, "rio-san");
+        assert_eq!(output.terms[0].target, "Rio-chan");
+        assert_eq!(output.terms[1].target, "", "a term rendered in kanji is dropped");
+        // What the model quoted from the page stays as it was read.
+        assert_eq!(output.lines[0].text, "りおちゃん");
+        assert_eq!(output.lines[0].cues, "ちゃん");
+        assert_eq!(output.scrub_foreign_script(), 0, "nothing is left to rewrite");
     }
 }

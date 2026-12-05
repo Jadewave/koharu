@@ -9,7 +9,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::send_json;
+use super::{Chat, send_json};
 use crate::{
     GenerationConfig as TranslationGeneration, Model, Provider, Result, TranslationRequest,
     backend::encode_image, prompt,
@@ -89,29 +89,11 @@ pub(super) async fn translate(
         .append_pair("key", api_key.expose_secret());
     let body = Request {
         system_instruction: Content::text(&system),
-        contents: [Content::user(&user, request.image.as_deref())?],
+        contents: [Content::user(&user, &request.images())?],
         generation_config: GenerationConfig {
             temperature: generation.temperature,
             max_output_tokens: generation.max_tokens,
-            thinking_config: generation.reasoning.map(|enabled| ThinkingConfig {
-                thinking_budget: model.starts_with("gemini-2.5").then(|| {
-                    if enabled {
-                        -1
-                    } else if model.starts_with("gemini-2.5-pro") {
-                        // Gemini 2.5 Pro cannot disable thinking; 128 is its minimum budget.
-                        128
-                    } else {
-                        0
-                    }
-                }),
-                thinking_level: (!model.starts_with("gemini-2.5")).then_some(if enabled {
-                    "high"
-                } else if model.starts_with("gemma-4") {
-                    "minimal"
-                } else {
-                    "low"
-                }),
-            }),
+            thinking_config: thinking_config(model, generation.reasoning),
             response_mime_type: "application/json",
             response_json_schema: schema,
         },
@@ -125,6 +107,71 @@ pub(super) async fn translate(
         .context("Gemini returned no candidate content")?
         .text;
     Ok(prompt::translations("gemini", &text, &request.segments)?)
+}
+
+fn thinking_config(model: &str, reasoning: Option<bool>) -> Option<ThinkingConfig> {
+    reasoning.map(|enabled| ThinkingConfig {
+        thinking_budget: model.starts_with("gemini-2.5").then(|| {
+            if enabled {
+                -1
+            } else if model.starts_with("gemini-2.5-pro") {
+                // Gemini 2.5 Pro cannot disable thinking; 128 is its minimum budget.
+                128
+            } else {
+                0
+            }
+        }),
+        thinking_level: (!model.starts_with("gemini-2.5")).then_some(if enabled {
+            "high"
+        } else if model.starts_with("gemma-4") {
+            "minimal"
+        } else {
+            "low"
+        }),
+    })
+}
+
+/// Asks the model for a JSON answer: the analysis of the work. Its pictures are the lossless
+/// WebP pages of the analysis.
+pub(super) async fn chat_json(
+    client: &Client,
+    model: &str,
+    generation: &TranslationGeneration,
+    chat: Chat,
+) -> Result<String> {
+    let api_key = koharu_secrets::get("gemini")?.context("gemini API key is not configured")?;
+    let mut url =
+        Url::parse(&format!("{ROOT}/{model}:generateContent")).expect("Gemini API root is valid");
+    url.query_pairs_mut()
+        .append_pair("key", api_key.expose_secret());
+    let mut parts = vec![Part::Text { text: &chat.user }];
+    for picture in &chat.images {
+        parts.push(Part::InlineData {
+            inline_data: InlineData {
+                mime_type: "image/webp",
+                data: crate::backend::lossless_data(picture)?.to_owned(),
+            },
+        });
+    }
+    let body = Request {
+        system_instruction: Content::text(&chat.system),
+        contents: [Content { parts }],
+        generation_config: GenerationConfig {
+            temperature: generation.temperature,
+            max_output_tokens: generation.max_tokens,
+            thinking_config: thinking_config(model, generation.reasoning),
+            response_mime_type: "application/json",
+            response_json_schema: chat.schema.clone(),
+        },
+    };
+    let response: Response = send_json("gemini", client.post(url).json(&body)).await?;
+    Ok(response
+        .candidates
+        .into_iter()
+        .next()
+        .and_then(|candidate| candidate.content.parts.into_iter().next())
+        .context("Gemini returned no candidate content")?
+        .text)
 }
 
 #[derive(Serialize)]
@@ -146,9 +193,9 @@ impl<'a> Content<'a> {
         }
     }
 
-    fn user(text: &'a str, image: Option<&image::DynamicImage>) -> anyhow::Result<Self> {
+    fn user(text: &'a str, images: &[std::sync::Arc<image::DynamicImage>]) -> anyhow::Result<Self> {
         let mut parts = vec![Part::Text { text }];
-        if let Some(image) = image {
+        for image in images {
             parts.push(Part::InlineData {
                 inline_data: InlineData {
                     mime_type: "image/jpeg",
@@ -289,7 +336,11 @@ mod tests {
     #[test]
     fn serializes_text_and_inline_image_parts() {
         let content =
-            Content::user("translate", Some(&image::DynamicImage::new_rgb8(1, 1))).unwrap();
+            Content::user(
+            "translate",
+            &[std::sync::Arc::new(image::DynamicImage::new_rgb8(1, 1))],
+        )
+        .unwrap();
         let value = serde_json::to_value(content).unwrap();
         assert_eq!(value["parts"][0]["text"], "translate");
         assert_eq!(value["parts"][1]["inlineData"]["mimeType"], "image/jpeg");
