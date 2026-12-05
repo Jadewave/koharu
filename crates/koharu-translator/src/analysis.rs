@@ -804,7 +804,7 @@ the pages you answer for. Do not answer for them."
     prompt
 }
 
-fn json_object(text: &str) -> Option<&str> {
+pub(crate) fn json_object(text: &str) -> Option<&str> {
     let text = text.trim();
     if text.starts_with('{') && serde_json::from_str::<Value>(text).is_ok() {
         return Some(text);
@@ -1836,6 +1836,7 @@ impl Translator {
         };
         if restarted && let Ok(mut memory) = self.memory.lock() {
             // Another work (or language): its first page must not see the lines of the last.
+            memory.recent.clear();
             memory.recent_pages.clear();
         }
         // The pairs the translations locked in an earlier run are stale; the pairs of this
@@ -1877,7 +1878,7 @@ impl Translator {
     /// Asks the model of the analysis for a JSON answer. A local model is loaded into the slot
     /// of the translation model and answers on this machine; any other provider is sent the
     /// request through its own API.
-    async fn chat_json(
+    pub(crate) async fn chat_json(
         &self,
         providers: &ProvidersConfig,
         selection: &ModelSelection,

@@ -662,18 +662,18 @@ export type TranslationConfig = {
 	 */
 	batch_pages: number,
 	/**
+	 * The longest summary of the pages translated before a request, in characters, sent with
+	 * it when it carries pictures: after every request the model writes the summary again, to
+	 * cover the pages it has just translated, so each request knows the whole work until then.
+	 * The summary costs one more request each time. 0 sends none.
+	 */
+	context_summary_chars: number,
+	/**
 	 * The most OCR lines a request of several pages carries: no page is added to the request
 	 * once its lines would pass this, which keeps the answer within the output limit. A single
 	 * page is always translated whole.
 	 */
 	max_segments: number,
-	/**
-	 * The most characters of earlier translated pages replayed to `model` with each page, so
-	 * that names, terms and the way people speak stay the same through the work. Every earlier
-	 * page goes when they fit; when they do not, the latest lines go first and the rest of the
-	 * budget is spent on older lines that share names or words with the page. 0 sends none.
-	 */
-	context_chars: number,
 	target_language: string,
 	instructions: string | null,
 };

@@ -12,6 +12,7 @@ pub(crate) fn prompts(request: &TranslationRequest) -> anyhow::Result<(String, S
         source_language: request.source_language,
         target_language: request.target_language,
         context: &request.context,
+        story_so_far: request.story.as_deref(),
         segments: request
             .segments
             .iter()
@@ -749,6 +750,13 @@ fn translation_rules(request: &TranslationRequest) -> String {
             Translate only the supplied segments; do not add text seen in the image that is absent from the input segments.
         "}.trim_end());
     }
+    if request.story.is_some() {
+        prompt.push_str("\n\n");
+        prompt.push_str(indoc! {"
+            Story so far:
+            The input carries `story_so_far`: a summary of everything translated before these pages. It is context only and is not to be translated. Use it to know who the characters are, how they are related and address each other, and what has happened, so that these pages are read in their place in the story, and keep the names and terms it uses.
+        "}.trim_end());
+    }
     if request.has_drafts() {
         prompt.push_str("\n\n");
         prompt.push_str(indoc! {"
@@ -774,8 +782,7 @@ fn translation_system_prompt(request: &TranslationRequest) -> String {
         prompt.push_str("\n\n");
         prompt.push_str(indoc! {"
             Context requirements:
-            The context holds lines of the earlier pages of the same work, in reading order, each with its source and the translation that stands in the work (some were corrected by the editor).
-            Use the supplied context to follow the story and to preserve terminology, character voice, pronouns, and dialogue continuity: render a name, a term or a way of addressing someone as the context already does, and change it only when the source clearly asks for it.
+            Use the supplied context to follow the story and to preserve terminology, character voice, pronouns, and dialogue continuity.
             Do not translate or return the context entries.
         "}.trim_end());
     }
@@ -797,6 +804,9 @@ struct TranslationInput<'a> {
     source_language: Option<Language>,
     target_language: Language,
     context: &'a [TranslationContext],
+    /// The summary of the whole work translated before this request: context only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    story_so_far: Option<&'a str>,
     segments: Vec<TranslationInputSegment<'a>>,
 }
 

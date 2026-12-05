@@ -205,15 +205,15 @@ pub struct TranslationConfig {
     /// page goes as an image whose outlines carry the numbers of its OCR lines, and the lines of
     /// all the pages follow in the text. 1 is a page at a time.
     pub batch_pages: usize,
+    /// The longest summary of the pages translated before a request, in characters, sent with
+    /// it when it carries pictures: after every request the model writes the summary again, to
+    /// cover the pages it has just translated, so each request knows the whole work until then.
+    /// The summary costs one more request each time. 0 sends none.
+    pub context_summary_chars: usize,
     /// The most OCR lines a request of several pages carries: no page is added to the request
     /// once its lines would pass this, which keeps the answer within the output limit. A single
     /// page is always translated whole.
     pub max_segments: usize,
-    /// The most characters of earlier translated pages replayed to `model` with each page, so
-    /// that names, terms and the way people speak stay the same through the work. Every earlier
-    /// page goes when they fit; when they do not, the latest lines go first and the rest of the
-    /// budget is spent on older lines that share names or words with the page. 0 sends none.
-    pub context_chars: usize,
     #[specta(type = String)]
     pub target_language: Language,
     pub instructions: Option<String>,
@@ -226,8 +226,8 @@ impl Default for TranslationConfig {
             generation: GenerationConfig::default(),
             analysis: None,
             batch_pages: 1,
+            context_summary_chars: 1500,
             max_segments: 40,
-            context_chars: 12_000,
             target_language: Language::English,
             instructions: None,
         }

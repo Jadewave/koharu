@@ -20,8 +20,8 @@ use std::{collections::HashSet, fmt::Write as _, sync::Arc};
 use image::DynamicImage;
 
 use crate::{
-    Error, GenerationConfig, Language, ModelSelection, PageAnalysis, Provider, TranslationContext,
-    TranslationRequest, Translator,
+    Error, GenerationConfig, Language, ModelSelection, PageAnalysis, Provider, TranslationRequest,
+    Translator,
     address::{self, Declared},
     analysis::analysis_config,
 };
@@ -163,8 +163,7 @@ impl Translator {
     /// Translates a page the analysis read. `sources` are the lines of the page as OCR read them,
     /// `image` the whole page with the numbered boxes of the lines. Returns `None` when the page
     /// has to be translated the old way: the notes are not those of this page, no model
-    /// answered, and the vision model left a line without a draft. `context` holds the earlier
-    /// pages of the work, source and translation, which the final model reads with the page.
+    /// answered, and the vision model left a line without a draft.
     pub async fn polish_page(
         &self,
         language: Language,
@@ -172,7 +171,6 @@ impl Translator {
         sources: &[String],
         image: Option<Arc<DynamicImage>>,
         instructions: Option<&str>,
-        context: Vec<TranslationContext>,
     ) -> anyhow::Result<Option<Polished>> {
         let config = analysis_config()?;
         if !config.translate {
@@ -183,10 +181,9 @@ impl Translator {
             .lock()
             .map(|story| story.context(analysis.position(), config.story_chars))
             .unwrap_or_default();
-        let Some(mut request) = polish_request(analysis, sources, language, instructions, &story, image) else {
+        let Some(request) = polish_request(analysis, sources, language, instructions, &story, image) else {
             return Ok(None);
         };
-        request.context = context;
         let expected: Vec<Option<Declared>> = request
             .pairs
             .iter()

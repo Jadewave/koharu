@@ -35,6 +35,8 @@ pub struct TranslationRequest {
     pub page_images: Vec<Arc<DynamicImage>>,
     /// For each segment, the index of its page among `page_images`. Empty for one page.
     pub segment_pages: Vec<usize>,
+    /// The summary of the whole work translated before this request, for context only.
+    pub story: Option<String>,
     /// For each segment, the words its notes decided for it (`None` where the notes give none).
     /// Empty when the page has no notes. The translation is held to them.
     pub pairs: Vec<Option<ExpectedPair>>,
@@ -62,6 +64,7 @@ impl TranslationRequest {
             image: None,
             page_images: Vec::new(),
             segment_pages: Vec::new(),
+            story: None,
             pairs: Vec::new(),
             speakers: false,
             drafts: Vec::new(),
@@ -97,6 +100,15 @@ impl TranslationRequest {
     ) -> Self {
         self.page_images = images;
         self.segment_pages = segment_pages;
+        self
+    }
+
+    /// Gives the model the summary of the work translated before this request: who the
+    /// characters are, how they are related and what has happened, so that the pages of this
+    /// request are read in their place in the story.
+    #[must_use]
+    pub fn with_story(mut self, story: impl Into<String>) -> Self {
+        self.story = Some(story.into());
         self
     }
 
