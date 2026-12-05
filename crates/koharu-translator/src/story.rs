@@ -73,10 +73,12 @@ impl Translator {
         }
         .for_model(selection);
         let images = if generation.vision == Some(true) {
-            pictures
-                .iter()
-                .map(|picture| encode_image_lossless(&shrink_to(picture, PICTURE_SIDE)?))
-                .collect::<anyhow::Result<Vec<_>>>()?
+            let mut encoded = Vec::with_capacity(pictures.len());
+            for picture in pictures {
+                let small = shrink_to(picture, PICTURE_SIDE)?;
+                encoded.push(encode_image_lossless(&small)?);
+            }
+            encoded
         } else {
             Vec::new()
         };
