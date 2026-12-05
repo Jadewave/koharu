@@ -367,7 +367,10 @@ impl Translator {
             pages
                 .pictures
                 .iter()
-                .map(|picture| encode_image_lossless(&shrink_to(picture, maximum)?))
+                .map(|picture| {
+                    let scaled = shrink_to(picture, maximum)?;
+                    encode_image_lossless(&scaled)
+                })
                 .collect::<anyhow::Result<Vec<_>>>()?
         } else {
             Vec::new()
