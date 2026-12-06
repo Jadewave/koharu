@@ -134,8 +134,17 @@ impl CredentialInput {
         } else if let Some(value) = self.value {
             if value.trim().is_empty() {
                 koharu_secrets::delete(key)?;
-            } else {
-                koharu_secrets::set(key, &value.into())?;
+            } else if let Err(error) = koharu_secrets::set(key, &value.clone().into()) {
+                // A machine without a usable credential store (a container, a locked keyring)
+                // holds the secret in the environment instead. Saving the very same secret
+                // again is not a failure: failing here would also refuse every other setting
+                // of the same save.
+                let already = koharu_secrets::get(key)?
+                    .is_some_and(|current| current.expose_secret().trim() == value.trim());
+                if !already {
+                    return Err(error.into());
+                }
+                tracing::warn!(%error, key, "credential store unavailable; using the environment");
             }
         }
         Ok(())

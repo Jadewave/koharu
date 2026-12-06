@@ -242,17 +242,40 @@ pub(crate) fn is_loopback(url: Option<&url::Url>) -> bool {
     })
 }
 
+/// The URL with the value of its `key` parameter hidden: the API key of some providers travels
+/// in the query string and must not reach the logs.
+fn without_key(url: &reqwest::Url) -> String {
+    let mut url = url.clone();
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(name, value)| {
+            let value = if name == "key" {
+                "***".to_owned()
+            } else {
+                value.into_owned()
+            };
+            (name.into_owned(), value)
+        })
+        .collect();
+    if !pairs.is_empty() {
+        url.query_pairs_mut().clear().extend_pairs(&pairs);
+    }
+    url.to_string()
+}
+
 pub(super) async fn send_json<T: DeserializeOwned>(
     provider: &'static str,
     request: RequestBuilder,
 ) -> Result<T> {
+    // A request error names its URL, and the URL of some providers holds the API key.
     let response = request
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .with_context(|| format!("{provider} request failed"))?;
 
     let status = response.status();
-    let url = response.url().to_string();
+    let url = without_key(response.url());
 
     let text = response
         .text()

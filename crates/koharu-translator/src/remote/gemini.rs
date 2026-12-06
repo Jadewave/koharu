@@ -33,6 +33,7 @@ pub(super) async fn models(client: &Client) -> Result<Vec<Model>> {
     Ok(response
         .models
         .into_iter()
+        .filter_map(|model| serde_json::from_value::<ListedModel>(model).ok())
         .filter(|model| {
             model
                 .supported_generation_methods
@@ -270,14 +271,20 @@ struct ResponsePart {
 
 #[derive(Deserialize)]
 struct ModelsResponse {
-    models: Vec<ListedModel>,
+    /// Read one by one (see `models`): an entry that does not fit must not hide the others.
+    models: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListedModel {
     name: String,
+    /// Missing for some of the entries Google lists.
+    #[serde(default)]
     display_name: String,
+    /// Missing for the models that cannot generate at all (realtime, decision ones): one such
+    /// entry must not hide every other model of the list.
+    #[serde(default)]
     supported_generation_methods: Vec<String>,
     #[serde(default)]
     thinking: bool,
@@ -286,6 +293,25 @@ struct ListedModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listed_model_without_methods_does_not_hide_the_others() {
+        let response: ModelsResponse = serde_json::from_str(
+            r#"{"models": [
+                {"name": "models/genie-4", "displayName": "Genie 4"},
+                {"name": "models/gemini-x", "supportedGenerationMethods": ["generateContent"]}
+            ]}"#,
+        )
+        .unwrap();
+        let listed: Vec<ListedModel> = response
+            .models
+            .into_iter()
+            .filter_map(|model| serde_json::from_value(model).ok())
+            .collect();
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].supported_generation_methods.is_empty());
+        assert_eq!(listed[1].supported_generation_methods, ["generateContent"]);
+    }
 
     #[test]
     fn serializes_structured_output_configuration() {
