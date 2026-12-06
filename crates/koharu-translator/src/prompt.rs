@@ -37,78 +37,6 @@ pub(crate) fn prompts(request: &TranslationRequest) -> anyhow::Result<(String, S
     Ok((translation_system_prompt(request), user))
 }
 
-/// The speaker of every segment a response holds, as the model wrote it. Also reads what a
-/// truncated response got as far as writing.
-pub(crate) fn speakers(text: &str) -> Vec<String> {
-    if let Ok(output) = serde_json::from_str::<TranslationOutput>(text) {
-        return output
-            .translations
-            .into_iter()
-            .filter_map(|segment| segment.speaker)
-            .collect();
-    }
-    let mut speakers = Vec::new();
-    let array = text
-        .find("\"translations\"")
-        .and_then(|key| text[key..].find('[').map(|offset| key + offset + 1));
-    if let Some(start) = array {
-        let mut rest = &text[start..];
-        loop {
-            rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
-            if !rest.starts_with('{') {
-                break;
-            }
-            let mut stream =
-                serde_json::Deserializer::from_str(rest).into_iter::<TranslationOutputSegment>();
-            let Some(Ok(segment)) = stream.next() else {
-                break;
-            };
-            let consumed = stream.byte_offset();
-            speakers.extend(segment.speaker);
-            rest = &rest[consumed..];
-        }
-    }
-    speakers
-}
-
-/// The `(id, speaker)` of every segment a response holds that wrote a speaker. Also reads what a
-/// truncated response got as far as writing.
-pub(crate) fn speaker_entries(text: &str) -> Vec<(usize, String)> {
-    if let Ok(output) = serde_json::from_str::<TranslationOutput>(text) {
-        return output
-            .translations
-            .into_iter()
-            .filter_map(|segment| {
-                let id = segment.id;
-                segment.speaker.map(|speaker| (id, speaker))
-            })
-            .collect();
-    }
-    let mut entries = Vec::new();
-    let array = text
-        .find("\"translations\"")
-        .and_then(|key| text[key..].find('[').map(|offset| key + offset + 1));
-    if let Some(start) = array {
-        let mut rest = &text[start..];
-        loop {
-            rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
-            if !rest.starts_with('{') {
-                break;
-            }
-            let mut stream =
-                serde_json::Deserializer::from_str(rest).into_iter::<TranslationOutputSegment>();
-            let Some(Ok(segment)) = stream.next() else {
-                break;
-            };
-            let consumed = stream.byte_offset();
-            let id = segment.id;
-            entries.extend(segment.speaker.map(|speaker| (id, speaker)));
-            rest = &rest[consumed..];
-        }
-    }
-    entries
-}
-
 /// Vietnamese words that open a line with a subject: pronouns and the words that stand for one.
 const VIETNAMESE_SUBJECTS: [&str; 34] = [
     "chúng ta", "chúng tôi", "chúng mình", "bọn anh", "bọn em", "bọn tôi", "bọn mình",
@@ -580,18 +508,6 @@ pub(crate) fn snippet(text: &str) -> String {
 }
 
 pub(crate) fn output_schema(expected: usize) -> Value {
-    output_schema_with(expected, false)
-}
-
-/// The schema for the translations of `request`: with a `speaker` string before `text` when
-/// the request asks the model to decide who speaks to whom first.
-pub(crate) fn request_schema(request: &TranslationRequest) -> Value {
-    output_schema_with(request.segments.len(), request.wants_speaker())
-}
-
-fn output_schema_with(expected: usize, speaker: bool) -> Value {
-    // Built in this order on purpose: the model writes the properties in the order they are
-    // listed, so the speaker is decided before the text.
     let mut properties = serde_json::Map::new();
     properties.insert(
         "id".to_owned(),
@@ -603,16 +519,6 @@ fn output_schema_with(expected: usize, speaker: bool) -> Value {
         }),
     );
     let mut required = vec![json!("id")];
-    if speaker {
-        properties.insert(
-            "speaker".to_owned(),
-            json!({
-                "type": "string",
-                "description": "Who speaks to whom and the pronoun pair, e.g. 'A>B: em - anh'; for a thought 'A>thought: mình' (the character and the first-person word); or 'narration'."
-            }),
-        );
-        required.push(json!("speaker"));
-    }
     properties.insert(
         "text".to_owned(),
         json!({
@@ -714,19 +620,6 @@ fn translation_rules(request: &TranslationRequest) -> String {
         } else {
             "\n- The notes stand in for the picture, which you do not see: never invent a speaker or a listener they do not name."
         });
-    }
-
-    if request.wants_speaker() {
-        prompt.push_str("\n\n");
-        prompt.push_str(indoc! {"
-            Speaker field:
-            - Each object has `id`, `speaker` and `text`, in that order. Fill `speaker` first, in a few words: 'Speaker>Listener: I-word - you-word' such as 'A>B: em - anh' where A and B are the two characters (or 'narration', or a thought, see below); use the name from the glossary or the context, or a short description such as 'khách hàng' when there is no name.
-            - For a thought or monologue write 'Name>thought: I-word' with the character's name and the first-person word that the character uses aloud (or 'mình'), for example 'Rio>thought: mình'. Use plain 'narration' only for narration that no character thinks or says.
-            - Then write `text` with exactly that pair, and keep the pair of the same Speaker>Listener that the context entries and the earlier lines already show, until the relationship clearly changes.
-        "}.trim_end());
-        if request.has_notes() {
-            prompt.push_str("\n- A segment that has a note takes its speaker and its listener into `speaker` in two or three words each (their sex and age, as in 'young man>girl'), then its pair, word for word: 'young man>girl: anh - em'.");
-        }
     }
 
     if request.page_images.len() > 1 {
@@ -1153,21 +1046,6 @@ mod tests {
     }
 
     #[test]
-    fn the_speaker_is_written_between_the_id_and_the_text() {
-        let schema = request_schema(&two_pages(Language::Vietnamese));
-        let item = &schema["properties"]["translations"]["items"];
-        assert_eq!(item["required"], serde_json::json!(["id", "speaker", "text"]));
-        let keys: Vec<&String> = item["properties"].as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["id", "speaker", "text"]);
-
-        let plain = request_schema(&two_pages(Language::English));
-        let item = &plain["properties"]["translations"]["items"];
-        assert_eq!(item["required"], serde_json::json!(["id", "text"]));
-        let single = request_schema(&TranslationRequest::new(["a"], Language::Vietnamese));
-        assert_eq!(single, output_schema(1));
-    }
-
-    #[test]
     fn the_speaker_in_the_output_is_accepted_and_ignored() {
         let sources = vec!["a".to_owned(), "b".to_owned()];
         let text = r#"{"translations":[{"id":0,"speaker":"A -> B: em - anh","text":"A"},{"id":1,"text":"B"}]}"#;
@@ -1209,15 +1087,6 @@ mod tests {
         assert!(system.len() > stable.len());
         assert!(!stable.contains("Context requirements"));
         assert!(!stable.contains("Additional instructions"));
-    }
-
-    #[test]
-    fn speakers_are_read_from_whole_and_cut_off_responses() {
-        let whole = r#"{"translations":[{"id":0,"speaker":"A>B: em - anh","text":"A"},{"id":1,"speaker":"narration","text":"B"}]}"#;
-        assert_eq!(speakers(whole), ["A>B: em - anh", "narration"]);
-        let cut = r#"{"translations":[{"id":0,"speaker":"A>B: em - anh","text":"A"},{"id":1,"spea"#;
-        assert_eq!(speakers(cut), ["A>B: em - anh"]);
-        assert!(speakers("not json").is_empty());
     }
 
     #[test]
@@ -1291,32 +1160,26 @@ mod tests {
     }
 
     #[test]
-    fn a_page_with_notes_makes_the_model_follow_them_and_write_its_speakers() {
+    fn a_page_with_notes_makes_the_model_follow_them() {
         let plain = TranslationRequest::new(["a", "b"], Language::Vietnamese);
-        assert!(!plain.has_notes() && !plain.wants_speaker());
+        assert!(!plain.has_notes());
         assert!(!translation_rules(&plain).contains("Notes of the analysis"));
 
         let noted = plain
             .clone()
-            .with_pairs(vec![pair("Sasaki", "anh"), None])
-            .with_speakers();
-        assert!(noted.has_notes() && noted.wants_speaker());
+            .with_pairs(vec![pair("Sasaki", "anh"), None]);
+        assert!(noted.has_notes());
         let rules = translation_rules(&noted);
         assert!(rules.contains("Notes of the analysis"));
         assert!(rules.contains("they win over your own reading"));
-        assert!(rules.contains("takes its speaker and its listener into `speaker` in two or three words each"));
         assert!(rules.contains("describe people by sex, age and look, not by name"));
         assert!(rules.contains("A line 'to a group'"));
         assert!(rules.contains("(speaker unknown)"));
         assert!(rules.contains("set the register of the whole sentence"));
-        let schema = request_schema(&noted);
-        assert!(schema["properties"]["translations"]["items"]["properties"]["speaker"].is_object());
         // Another target language has no pronoun pairs to follow.
         let english = TranslationRequest::new(["a", "b"], Language::English)
-            .with_pairs(vec![pair("Sasaki", "I"), None])
-            .with_speakers();
+            .with_pairs(vec![pair("Sasaki", "I"), None]);
         assert!(!translation_rules(&english).contains("Notes of the analysis"));
-        assert!(!english.wants_speaker());
     }
 
     #[test]
@@ -1328,10 +1191,6 @@ mod tests {
         assert_eq!(subset.pairs.len(), 2);
         assert_eq!(subset.pairs[0].as_ref().unwrap().speaker, "C");
         assert_eq!(subset.pairs[1].as_ref().unwrap().speaker, "A");
-        // Without images the page keeps asking for speakers.
-        let mut noted = noted.with_speakers();
-        noted.remove_image();
-        assert!(noted.wants_speaker());
     }
 
     #[test]

@@ -53,9 +53,6 @@ fn stop_on_loop(chunk: TokenChunk<'_>) -> anyhow::Result<GenerationControl> {
 pub struct LocalTranslator {
     descriptor: LocalModelDescriptor,
     llm: Arc<Llm>,
-    /// The `speaker` the model wrote for each source line of the last pages, by source text.
-    /// `Translator` takes it after a page and decides what to keep (see `address`).
-    speakers: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl LocalTranslator {
@@ -88,16 +85,7 @@ impl LocalTranslator {
         Ok(Self {
             descriptor,
             llm: Arc::new(llm),
-            speakers: std::sync::Mutex::default(),
         })
-    }
-
-    /// The speakers the model wrote since the last call, by source text; empties the record.
-    pub(crate) fn take_speakers(&self) -> std::collections::HashMap<String, String> {
-        self.speakers
-            .lock()
-            .map(|mut seen| std::mem::take(&mut *seen))
-            .unwrap_or_default()
     }
 
     pub(crate) async fn translate(
@@ -134,9 +122,7 @@ impl LocalTranslator {
                 attempt,
                 "local translation skipped segments; translating them again"
             );
-            // Encoding the page images on CPU takes minutes, so retries are text only.
-            let mut retry = request.select(&missing);
-            retry.drop_images();
+            let retry = request.select(&missing);
             let mut retry_options = options.clone();
             retry_options.seed = retry_options.seed.wrapping_add(attempt);
             let (retried, still_missing) = self.generate(&retry, reasoning, &retry_options).await?;
@@ -171,10 +157,10 @@ impl LocalTranslator {
     ) -> Result<(Vec<String>, Vec<usize>)> {
         let images = request.images();
         let (prompt, shared_prefix) = self.render_prompt(request, reasoning)?;
-        let schema = prompt::request_schema(request);
+        let schema = prompt::output_schema(request.segments.len());
         let llm = Arc::clone(&self.llm);
         let mut options = options.clone();
-        // Each segment needs room for its id, its speaker and its text, so a request with
+        // Each segment needs room for its id and its text, so a request with
         // many segments (several pages) must not be cut off by the single page limit.
         options.max_tokens = options
             .max_tokens
@@ -198,42 +184,7 @@ impl LocalTranslator {
             reasoning,
             "local generation finished"
         );
-        // Shows the speakers the model decided on; `parent: None` prints it right away.
         tracing::debug!(parent: None, response = %output.text, "local translation response");
-        if request.wants_speaker() {
-            // What the model decided about who speaks to whom. It is logged, and recorded for
-            // `Translator`, which only keeps a pair after the translations confirm it, so a
-            // wrong guess cannot become a rule on its own.
-            // The record is by source text, and one text can stand on a page twice (はい, …)
-            // said by two people: what the model wrote for it counts only when both agree,
-            // else it says nothing about either line. A later call (a retry) replaces it.
-            let mut answered: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-            for (id, speaker) in prompt::speaker_entries(&output.text) {
-                if let Some(source) = request.segments.get(id) {
-                    match answered.get(source) {
-                        Some(known) if *known != speaker => {
-                            answered.insert(source.clone(), String::new());
-                        }
-                        _ => {
-                            answered.insert(source.clone(), speaker);
-                        }
-                    }
-                }
-            }
-            if let Ok(mut seen) = self.speakers.lock() {
-                seen.extend(answered);
-            }
-            let mut decided: Vec<String> = Vec::new();
-            for speaker in prompt::speakers(&output.text) {
-                if !decided.contains(&speaker) {
-                    decided.push(speaker);
-                }
-            }
-            if !decided.is_empty() {
-                tracing::info!(parent: None, speakers = %decided.join(" | "), "speakers decided for this page");
-            }
-        }
         Ok(prompt::parse_translations(
             "local",
             &output.text,

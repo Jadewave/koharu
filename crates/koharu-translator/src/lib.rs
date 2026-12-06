@@ -12,6 +12,7 @@ mod polish;
 mod prompt;
 mod provider;
 mod remote;
+mod review;
 mod script_guard;
 mod story;
 
@@ -29,6 +30,7 @@ use local::LocalTranslator;
 pub use analysis::{AnalysisConfig, AnalysisModel, AnalysisPage, AnalysisSelection, PageAnalysis};
 pub use remote::{TokenUsage, Tokens};
 pub use backend::{ExpectedPair, GlossaryEntry, TranslationContext, TranslationRequest};
+pub use review::ReviewSelection;
 pub use story::StoryLine;
 pub use polish::Polished;
 
@@ -410,6 +412,12 @@ impl Translator {
         }
 
         let generation = generation.for_model(selection);
+        // The review model may read the pages even when the translation model does not.
+        let review_pictures = if request.review.is_some() {
+            request.images()
+        } else {
+            Vec::new()
+        };
 
         if request.context.is_empty() {
             request.context = self.recall(request.target_language);
@@ -478,14 +486,6 @@ impl Translator {
         } else {
             script_guard::latinize_all(translated)
         };
-        let translated = if request.target_language == Language::Vietnamese
-            && selection.provider == Provider::Local
-        {
-            self.with_consistent_pairs(selection, generation, &request, translated)
-                .await
-        } else {
-            translated
-        };
         let translated = if request.target_language == Language::Vietnamese {
             self.without_invented_subjects(selection, generation, &request, translated)
                 .await
@@ -498,154 +498,12 @@ impl Translator {
             self.without_foreign_script(selection, generation, &request, translated)
                 .await
         };
+        let translated = self
+            .reviewed_address(&request, &review_pictures, translated)
+            .await;
         self.remember(request.target_language, &request.segments, &translated);
         tracing::Span::current().record("outcome", "completed");
         Ok((provider_id, translated))
-    }
-
-    /// Keeps the pronoun pairs of the work consistent. For every line the model wrote who
-    /// speaks to whom and the pair of pronouns. A line whose pair (or self pronoun) differs from
-    /// the pair of its direction is translated again with that pair spelled out. A page the
-    /// analysis read has a pair for every line in its notes: its lines are held to those instead
-    /// of to the rest of their direction. The pairs the final translations show are remembered,
-    /// and a pair with enough evidence is locked: it goes to every later page as a glossary
-    /// `address` entry.
-    async fn with_consistent_pairs(
-        &self,
-        selection: &ModelSelection,
-        generation: GenerationConfig,
-        request: &TranslationRequest,
-        mut translated: Vec<String>,
-    ) -> Vec<String> {
-        let Ok(local) = self.local(selection).await else {
-            return translated;
-        };
-        let speakers = local.take_speakers();
-        let declare = |speakers: &std::collections::HashMap<String, String>, index: usize| {
-            speakers
-                .get(&request.segments[index])
-                .and_then(|speaker| address::parse_declared(speaker))
-        };
-        let think = |speakers: &std::collections::HashMap<String, String>, index: usize| {
-            speakers
-                .get(&request.segments[index])
-                .and_then(|speaker| address::parse_thought(speaker))
-        };
-        let mut declared: Vec<Option<address::Declared>> = (0..translated.len())
-            .map(|index| declare(&speakers, index))
-            .collect();
-        let mut thoughts: Vec<Option<address::Thought>> = (0..translated.len())
-            .map(|index| think(&speakers, index))
-            .collect();
-        // What the notes of the page decided for each line, when the analysis read the page.
-        let expected: Vec<Option<address::Declared>> = request
-            .pairs
-            .iter()
-            .map(|pair| pair.as_ref().and_then(address::Declared::expected))
-            .collect();
-        let noted = expected.iter().any(Option::is_some);
-        if declared.iter().all(Option::is_none) && !noted {
-            return translated;
-        }
-        let (pair_flagged, thought_flagged) = self
-            .pairs
-            .lock()
-            .map(|book| {
-                let pairs = if noted {
-                    address::conflicts_with_notes(&expected, &declared, &translated)
-                } else {
-                    book.conflicts(&declared, &translated)
-                };
-                (
-                    pairs,
-                    book.thought_conflicts(&thoughts, &declared, &translated),
-                )
-            })
-            .unwrap_or_default();
-        let mut flagged: Vec<usize> = pair_flagged
-            .iter()
-            .chain(&thought_flagged)
-            .copied()
-            .collect();
-        flagged.sort_unstable();
-        flagged.dedup();
-        if !flagged.is_empty() {
-            let note = self
-                .pairs
-                .lock()
-                .map(|book| {
-                    let mut notes: Vec<String> = Vec::new();
-                    if !pair_flagged.is_empty() {
-                        notes.push(if noted {
-                            address::notes_note(&expected, &flagged, &pair_flagged)
-                        } else {
-                            book.note(&declared, &pair_flagged)
-                        });
-                    }
-                    if !thought_flagged.is_empty() {
-                        notes.push(book.thought_note(&thoughts, &declared, &thought_flagged));
-                    }
-                    notes.join("\n")
-                })
-                .unwrap_or_default();
-            tracing::warn!(
-                count = flagged.len(),
-                sources = ?preview(&request.segments, &flagged),
-                "lines use another pair of pronouns than the rest of their direction; translating them again"
-            );
-            let mut retry = request.select(&flagged);
-            retry.drop_images();
-            retry.instructions = Some(match retry.instructions.take() {
-                Some(instructions) if !instructions.trim().is_empty() => {
-                    format!("{instructions}\n\n{note}")
-                }
-                _ => note,
-            });
-            match self.translate_segments(selection, generation, &retry).await {
-                Ok(retried) if retried.len() == flagged.len() => {
-                    let fresh = local.take_speakers();
-                    for (&index, text) in flagged.iter().zip(retried) {
-                        translated[index] = text;
-                        declared[index] = declare(&fresh, index);
-                        thoughts[index] = think(&fresh, index);
-                    }
-                }
-                Ok(_) => tracing::warn!(
-                    "the pronoun retry returned the wrong number of lines; keeping the first"
-                ),
-                Err(error) => {
-                    tracing::warn!(%error, "the pronoun retry failed; keeping the first translation");
-                }
-            }
-            // A line that still disagrees is no evidence for any pair.
-            let still = self
-                .pairs
-                .lock()
-                .map(|book| {
-                    if noted {
-                        address::conflicts_with_notes(&expected, &declared, &translated)
-                    } else {
-                        book.conflicts(&declared, &translated)
-                    }
-                })
-                .unwrap_or_default();
-            for index in still {
-                declared[index] = None;
-            }
-        }
-        // A page with notes names its people by what they look like, not by name, and the notes
-        // decide its words: what the model wrote for them is no evidence of a pair between two
-        // characters, so nothing is learned from it.
-        if noted {
-            return translated;
-        }
-        if let Ok(mut book) = self.pairs.lock() {
-            let locked = book.learn(&declared, &translated);
-            if locked > 0 {
-                tracing::info!(locked, pairs = ?book.entries(), "pronoun pairs locked for this work");
-            }
-        }
-        translated
     }
 
     /// The names of the glossary: a line that holds one of them may rightly start with it.
@@ -693,9 +551,6 @@ impl Translator {
             "translations open with a subject the source does not have; translating them again"
         );
         let mut retry = request.select(&flagged);
-        if selection.provider == Provider::Local {
-            retry.drop_images();
-        }
         retry.instructions = Some(match retry.instructions.take() {
             Some(instructions) if !instructions.trim().is_empty() => {
                 format!("{instructions}\n\n{NO_SUBJECT_NOTE}")
@@ -765,9 +620,6 @@ impl Translator {
         );
         let note = foreign_script_note(request.target_language);
         let mut retry = request.select(&flagged);
-        if selection.provider == Provider::Local {
-            retry.drop_images();
-        }
         retry.instructions = Some(match retry.instructions.take() {
             Some(instructions) if !instructions.trim().is_empty() => {
                 format!("{instructions}\n\n{note}")
@@ -1136,11 +988,6 @@ impl Translator {
             "reasoning pass produced looping segments; translating them again without reasoning"
         );
         let mut retry = request.select(&redo);
-        if selection.provider == Provider::Local {
-            // Encoding the page images on CPU takes minutes per call, so the local retry is
-            // text only.
-            retry.drop_images();
-        }
         let mut failed: Vec<usize> = Vec::new();
         let without_reasoning = GenerationConfig {
             reasoning: Some(false),

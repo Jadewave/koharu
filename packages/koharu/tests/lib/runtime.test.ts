@@ -23,6 +23,7 @@ const preferences: Preferences = {
       },
       generation: { vision: true, reasoning: true },
       analysis: null,
+      review: null,
       batch_pages: 1,
       context_summary_chars: 1500,
       max_segments: 40,

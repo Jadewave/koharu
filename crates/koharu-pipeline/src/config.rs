@@ -201,6 +201,10 @@ pub struct TranslationConfig {
     /// None: no analysis, and `model` alone reads each page with `generation` (its vision and
     /// reasoning switches).
     pub analysis: Option<koharu_translator::AnalysisSelection>,
+    /// The model that reviews the words of address (how the speakers call themselves and each
+    /// other) once `model` has translated: it corrects only the lines whose words are wrong.
+    /// None: no review.
+    pub review: Option<koharu_translator::ReviewSelection>,
     /// How many consecutive pages `model` translates in one request when it sees the pages: each
     /// page goes as an image whose outlines carry the numbers of its OCR lines, and the lines of
     /// all the pages follow in the text. 1 is a page at a time.
@@ -225,6 +229,7 @@ impl Default for TranslationConfig {
             model: koharu_translator::ModelSelection::default(),
             generation: GenerationConfig::default(),
             analysis: None,
+            review: None,
             batch_pages: 1,
             context_summary_chars: 1500,
             max_segments: 40,

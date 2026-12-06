@@ -37,12 +37,11 @@ pub struct TranslationRequest {
     pub segment_pages: Vec<usize>,
     /// The summary of the whole work translated before this request, for context only.
     pub story: Option<String>,
+    /// The model that reviews the words of address once the request is translated.
+    pub review: Option<crate::ReviewSelection>,
     /// For each segment, the words its notes decided for it (`None` where the notes give none).
     /// Empty when the page has no notes. The translation is held to them.
     pub pairs: Vec<Option<ExpectedPair>>,
-    /// Asks the model to write `speaker` before every `text` although no page image is attached,
-    /// so that what it wrote can be checked against `pairs`.
-    pub speakers: bool,
     /// For each segment, a first translation made by a model that saw the page (empty where it
     /// made none). The translator reads it as a draft to improve, not as the answer. Empty when
     /// there are no drafts.
@@ -65,8 +64,8 @@ impl TranslationRequest {
             page_images: Vec::new(),
             segment_pages: Vec::new(),
             story: None,
+            review: None,
             pairs: Vec::new(),
-            speakers: false,
             drafts: Vec::new(),
         }
     }
@@ -112,6 +111,13 @@ impl TranslationRequest {
         self
     }
 
+    /// Has the words of address of the translation reviewed by this model once it is made.
+    #[must_use]
+    pub fn with_review(mut self, review: crate::ReviewSelection) -> Self {
+        self.review = Some(review);
+        self
+    }
+
     /// The words the notes of the page decided for every segment (see `pairs`). `pairs` must
     /// have one entry for each segment, else it is ignored.
     #[must_use]
@@ -147,13 +153,6 @@ impl TranslationRequest {
         !self.drafts.is_empty()
     }
 
-    /// Makes the model write who speaks to whom before each translation (see `speakers`).
-    #[must_use]
-    pub fn with_speakers(mut self) -> Self {
-        self.speakers = true;
-        self
-    }
-
     /// Whether the page was read by the analysis: its notes are in the instructions.
     pub(crate) fn has_notes(&self) -> bool {
         !self.pairs.is_empty()
@@ -179,15 +178,6 @@ impl TranslationRequest {
             subset.drafts = indices.iter().map(|&index| self.drafts[index].clone()).collect();
         }
         subset
-    }
-
-    /// Whether the model writes a `speaker` (who speaks to whom, and the pronoun pair) before
-    /// each translation. Only requests built for the local model ask for it: those with page
-    /// images, and those that were told to (`speakers`, for a page with notes, which has no
-    /// image). Only when the target is Vietnamese, the language that needs a pronoun pair.
-    pub(crate) fn wants_speaker(&self) -> bool {
-        self.target_language == Language::Vietnamese
-            && (!self.segment_pages.is_empty() || self.speakers)
     }
 
     /// Drops every image: retries are text only because encoding images on a CPU is slow.

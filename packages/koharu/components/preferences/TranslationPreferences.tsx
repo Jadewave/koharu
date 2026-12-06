@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 
 import { ModelPicker } from '@/components/controls/ModelPicker'
 import { AnalysisPreferences } from '@/components/preferences/AnalysisPreferences'
+import { ReviewPreferences } from '@/components/preferences/ReviewPreferences'
 import { GenerationPreferences } from '@/components/preferences/GenerationPreferences'
 import {
   NumberField,
@@ -155,6 +156,13 @@ export function TranslationPreferences({
         modelChoices={modelChoices}
         providers={providers}
         onChange={(analysis) => onChange({ ...value, analysis })}
+      />
+
+      <ReviewPreferences
+        value={value.review}
+        modelChoices={modelChoices}
+        providers={providers}
+        onChange={(review) => onChange({ ...value, review })}
       />
 
       <GenerationPreferences

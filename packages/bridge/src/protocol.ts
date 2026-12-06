@@ -471,6 +471,23 @@ export type AnalysisSelection = {
 	batch_pages: number,
 };
 
+/**
+ * The model the user chose to review the words of address, as the translation settings hold it.
+ * Any model of the picker can review: local, or hosted by any provider.
+ */
+export type ReviewSelection = {
+	model: ModelSelection,
+	/**
+	 * Whether the model is sent the pictures of the pages (when the request has them). Off: it
+	 * reads the lines and the notes only.
+	 */
+	vision: boolean,
+	/**
+	 * Whether the model thinks before it answers. Slower.
+	 */
+	reasoning: boolean,
+};
+
 export type ModelSelection = {
 	provider: Provider,
 	model?: string | null,
@@ -655,6 +672,12 @@ export type TranslationConfig = {
 	 * reasoning switches).
 	 */
 	analysis: AnalysisSelection | null,
+	/**
+	 * The model that reviews the words of address (how the speakers call themselves and each
+	 * other) once `model` has translated: it corrects only the lines whose words are wrong.
+	 * None: no review.
+	 */
+	review: ReviewSelection | null,
 	/**
 	 * How many consecutive pages `model` translates in one request when it sees the pages: each
 	 * page goes as an image whose outlines carry the numbers of its OCR lines, and the lines of

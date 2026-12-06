@@ -124,6 +124,7 @@ impl Arguments {
                 },
                 generation: GenerationConfig::default(),
                 analysis: None,
+                review: None,
                 batch_pages: 1,
                 context_summary_chars: 1500,
                 max_segments: 40,

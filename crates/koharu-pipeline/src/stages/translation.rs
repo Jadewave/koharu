@@ -263,7 +263,6 @@ impl Processor {
         input: &StageInput,
         current: &PageTexts,
     ) -> Result<(&'static str, BTreeMap<EntityId, String>)> {
-        let local = self.config.model.provider == Provider::Local;
         let mut pages = vec![current.clone()];
         let mut images: Vec<Arc<DynamicImage>> = Vec::new();
         // A page the vision models read is translated from text alone: their notes say who
@@ -390,16 +389,13 @@ impl Processor {
             tracing::debug!(%notes, "notes the translation model reads with the page");
         }
         // The notes say which words every line uses for "I" and "you": the translation is held
-        // to them, and a local model writes who speaks to whom so that it can be.
+        // to them.
         if let Some(analysis) = analysis.as_ref().filter(|_| notes.is_some()) {
             // The rough translation of the vision model fixed the words of address; the model
             // that writes the final translation improves on it and keeps those words.
             request = request
                 .with_pairs(analysis.expected_pairs(&read))
                 .with_drafts(analysis.drafts(&read));
-            if local {
-                request = request.with_speakers();
-            }
         }
         let instructions = [self.config.instructions.as_deref(), notes.as_deref()]
             .into_iter()
@@ -409,12 +405,15 @@ impl Processor {
         if !instructions.is_empty() {
             request = request.with_instructions(instructions);
         }
+        if let Some(review) = &self.config.review {
+            request = request.with_review(review.clone());
+        }
         if with_images && let Some(story) = self.story().clone() {
             request = request.with_story(story);
         }
         let round_images = marked.clone();
         if with_images {
-            request = if local || marked.len() > 1 {
+            request = if marked.len() > 1 {
                 request.with_pages(marked, segment_pages)
             } else if let Some(image) = marked.into_iter().next() {
                 request.with_image(image)
@@ -722,7 +721,7 @@ fn strip_parenthetical(source: &str, text: &str) -> String {
 /// Vertical-bar look-alikes that models emit as line separators.
 const SEPARATOR_CHARACTERS: [char; 5] = ['|', '\u{ff5c}', '\u{2502}', '\u{00a6}', '\u{2016}'];
 
-/// Removes artifacts local models leave in translations: separator bars used in place of
+/// Removes artifacts models leave in translations: separator bars used in place of
 /// line breaks, control and zero-width characters, and replacement glyphs. Line breaks are
 /// kept. A separator that already appears in the source text is left alone.
 fn clean_translation(source: &str, text: &str) -> String {
