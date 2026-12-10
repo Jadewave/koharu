@@ -4,7 +4,10 @@ use anyhow::Result;
 use koharu_pipeline::PipelineConfig;
 use koharu_renderer::TypesettingConfig;
 use koharu_secrets::ExposeSecret as _;
-use koharu_translator::{Language, Model, Provider, ProviderConfig, ProvidersConfig};
+use koharu_translator::{
+    Language, Model, Provider, ProviderConfig, ProvidersConfig, endpoint_secret_key,
+    is_endpoint_id,
+};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -51,6 +54,15 @@ pub struct ProviderPreference {
     pub name: String,
     pub config: ProviderConfig,
     pub credential: Option<CredentialInput>,
+    /// The API key of each extra endpoint of the OpenAI-compatible provider, by endpoint id.
+    /// Empty for every other provider.
+    pub endpoint_credentials: Vec<EndpointCredential>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Type)]
+pub struct EndpointCredential {
+    pub id: String,
+    pub credential: CredentialInput,
 }
 
 impl ProviderPreferences {
@@ -66,10 +78,26 @@ impl ProviderPreferences {
                     let key: &'static str = provider.into();
                     Some(CredentialInput::load(key)?)
                 };
+                let endpoint_credentials = match &config {
+                    ProviderConfig::OpenAiCompatible(settings) => settings
+                        .endpoints
+                        .iter()
+                        .map(|endpoint| {
+                            Ok(EndpointCredential {
+                                id: endpoint.id.clone(),
+                                credential: CredentialInput::load(&endpoint_secret_key(
+                                    &endpoint.id,
+                                ))?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    _ => Vec::new(),
+                };
                 Ok(ProviderPreference {
                     name: provider.name().to_owned(),
                     config,
                     credential,
+                    endpoint_credentials,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -78,23 +106,44 @@ impl ProviderPreferences {
 
     fn into_config(self) -> Result<ProvidersConfig> {
         let mut configs = Vec::with_capacity(self.entries.len());
-        let mut credentials = Vec::with_capacity(self.entries.len().saturating_sub(1));
+        let mut credentials: Vec<(String, CredentialInput)> =
+            Vec::with_capacity(self.entries.len().saturating_sub(1));
         for entry in self.entries {
             let provider = entry.config.provider();
             match entry.credential {
                 None if provider == Provider::Local => {}
                 Some(credential) if provider != Provider::Local => {
                     let key: &'static str = provider.into();
-                    credentials.push((key, credential));
+                    credentials.push((key.to_owned(), credential));
                 }
                 None => anyhow::bail!("missing credential input for {provider}"),
                 Some(_) => anyhow::bail!("local translation does not accept credentials"),
+            }
+            if let ProviderConfig::OpenAiCompatible(settings) = &entry.config {
+                let mut seen = std::collections::HashSet::new();
+                for endpoint in &settings.endpoints {
+                    if !is_endpoint_id(&endpoint.id) {
+                        anyhow::bail!(
+                            "the id of an OpenAI-compatible endpoint is made of lowercase letters, digits and dashes: {:?}",
+                            endpoint.id
+                        );
+                    }
+                    if !seen.insert(endpoint.id.as_str()) {
+                        anyhow::bail!("two OpenAI-compatible endpoints share the id {}", endpoint.id);
+                    }
+                }
+                // A secret is saved only for an endpoint that exists.
+                for extra in entry.endpoint_credentials {
+                    if seen.contains(extra.id.as_str()) {
+                        credentials.push((endpoint_secret_key(&extra.id), extra.credential));
+                    }
+                }
             }
             configs.push(entry.config);
         }
         let config = ProvidersConfig::from_entries(configs)?;
         for (key, credential) in credentials {
-            credential.save(key)?;
+            credential.save(&key)?;
         }
         Ok(config)
     }

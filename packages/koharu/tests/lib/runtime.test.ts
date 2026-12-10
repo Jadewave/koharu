@@ -25,6 +25,8 @@ const preferences: Preferences = {
       analysis: null,
       review: null,
       batch_pages: 1,
+      image_max_side: 2048,
+      local_image_tokens: 700,
       context_summary_chars: 1500,
       max_segments: 40,
       target_language: 'en-US',

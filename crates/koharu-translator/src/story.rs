@@ -1,25 +1,17 @@
 //! The running summary of a work that travels with every request that carries pictures.
 //!
 //! After a request has translated some pages, the model that translated them writes the summary
-//! again: the summary so far, brought up to date with what these pages show and say. The next
-//! request is sent with it, so every request knows the whole work translated until then, not only
-//! the pages it carries.
-
-use std::sync::Arc;
+//! again: the summary so far, brought up to date with what these pages say. The pictures are not
+//! sent again: the request that translated the pages has read them already, and what they showed
+//! is in its translations. The next request is sent with the summary, so every request knows the
+//! whole work translated until then, not only the pages it carries.
 
 use anyhow::{Context, anyhow};
-use image::DynamicImage;
 use serde_json::{Value, json};
 
 use crate::{
-    GenerationConfig, Language, ModelSelection, Provider, Translator,
-    analysis::json_object,
-    backend::{encode_image_lossless, shrink_to},
-    remote,
+    GenerationConfig, Language, ModelSelection, Provider, Translator, analysis::json_object, remote,
 };
-
-/// The longest side of a page picture sent for the summary, in pixels.
-const PICTURE_SIDE: u32 = 1280;
 
 /// The most tokens the model may answer with: the summary, thinking excluded.
 const ANSWER_TOKENS: u32 = 2048;
@@ -29,17 +21,16 @@ const ANSWER_TOKENS: u32 = 2048;
 pub struct StoryLine {
     /// The page of the line among the pages of the request, from 0.
     pub page: usize,
-    /// The number of the line in the request: the number its outline carries on the picture.
+    /// The number of the line in the request.
     pub id: usize,
     pub source: String,
     pub translation: String,
 }
 
 impl Translator {
-    /// Brings the summary of the work up to date with the pages a request has just translated.
-    /// `pictures` are those pages (their outlines carry the numbers of `lines`); they are sent
-    /// only when the model reads pictures. The answer is cut to `max_chars` characters. Returns
-    /// None for a provider that only translates text and cannot summarize.
+    /// Brings the summary of the work up to date with the lines a request has just translated.
+    /// The answer is cut to `max_chars` characters. Returns None for a provider that only
+    /// translates text and cannot summarize.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub async fn summarize_story(
@@ -48,7 +39,6 @@ impl Translator {
         generation: GenerationConfig,
         language: Language,
         previous: Option<&str>,
-        pictures: &[Arc<DynamicImage>],
         lines: &[StoryLine],
         max_chars: usize,
     ) -> crate::Result<Option<String>> {
@@ -69,23 +59,14 @@ impl Translator {
             top_p: Some(0.95),
             max_tokens: Some(ANSWER_TOKENS),
             reasoning: Some(false),
+            vision: Some(false),
             ..generation
         }
         .for_model(selection);
-        let images = if generation.vision == Some(true) {
-            let mut encoded = Vec::with_capacity(pictures.len());
-            for picture in pictures {
-                let small = shrink_to(picture, PICTURE_SIDE)?;
-                encoded.push(encode_image_lossless(&small)?);
-            }
-            encoded
-        } else {
-            Vec::new()
-        };
         let chat = remote::Chat {
             system: system_prompt(language, max_chars),
-            user: user_prompt(previous, lines, !images.is_empty()),
-            images,
+            user: user_prompt(previous, lines),
+            images: Vec::new(),
             schema_name: "story_summary",
             schema: json!({
                 "type": "object",
@@ -119,11 +100,10 @@ fn system_prompt(language: Language, max_chars: usize) -> String {
     format!(
         "You keep the running summary of a comic that is being translated into {language}, so that \
 whoever translates the next pages knows the work so far. You get the summary written until now, \
-then the pages that were just translated (their pictures when attached, and for every line its \
-number, its source text and its translation). The red outlines on a picture carry the numbers of \
-the lines.\n\n\
+then the lines of the pages that were just translated (for every line its number, its source text \
+and its translation).\n\n\
 Write the summary again so that it covers the whole work up to and including these pages: who the \
-characters are (by name, or by how they look while they have none) and how they are related and \
+characters are (by name, or by how the lines call them while they have none) and how they are related and \
 address each other, where and when things happen, what has happened and what is going on now. \
 Keep every name and term exactly as the translations write it. Do not invent anything the pages \
 and the earlier summary do not show. Write in {language}, in plain sentences, at most \
@@ -134,7 +114,7 @@ Answer with the JSON object only."
     )
 }
 
-fn user_prompt(previous: Option<&str>, lines: &[StoryLine], with_pictures: bool) -> String {
+fn user_prompt(previous: Option<&str>, lines: &[StoryLine]) -> String {
     let mut prompt = String::from("Summary so far:\n");
     match previous {
         Some(previous) => {
@@ -143,11 +123,7 @@ fn user_prompt(previous: Option<&str>, lines: &[StoryLine], with_pictures: bool)
         }
         None => prompt.push_str("(none: these are the first pages)"),
     }
-    prompt.push_str("\n\nPages just translated");
-    if with_pictures {
-        prompt.push_str(" (the pictures are attached in page order)");
-    }
-    prompt.push_str(":\n");
+    prompt.push_str("\n\nPages just translated:\n");
     let mut page = None;
     for line in lines {
         if page != Some(line.page) {
@@ -165,7 +141,7 @@ fn user_prompt(previous: Option<&str>, lines: &[StoryLine], with_pictures: bool)
 }
 
 /// The text cut to `max_chars` characters, at the end of a word when there is one near.
-fn clip(text: &str, max_chars: usize) -> String {
+pub(crate) fn clip(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
     }
@@ -196,10 +172,10 @@ mod tests {
                 translation: "d".into(),
             },
         ];
-        let prompt = user_prompt(None, &lines, true);
+        let prompt = user_prompt(None, &lines);
         assert!(prompt.contains("(none: these are the first pages)"));
         assert!(prompt.contains("Page 1:\n- 0: a => b\nPage 2:\n- 1: c => d\n"));
-        assert!(user_prompt(Some("Earlier."), &lines, false).contains("(8 characters)\nEarlier."));
+        assert!(user_prompt(Some("Earlier."), &lines).contains("(8 characters)\nEarlier."));
         let system = system_prompt(Language::English, 1000);
         assert!(system.contains("at most 1000 characters"));
         assert!(system.contains("about 900 characters or fewer"));

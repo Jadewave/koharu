@@ -50,10 +50,29 @@ const FIELD_HINTS: [(&str, &[&str]); 5] = [
     ("presence_penalty", &["presence_penalty"]),
 ];
 
+/// Between the id of an endpoint and the name of a model on it: `nvidia::meta/llama-3`.
+const ENDPOINT_SEPARATOR: &str = "::";
+
+/// An OpenAI-compatible server besides the default one. Its models are listed as
+/// `{id}::{model}`; its API key is the secret `openai-compatible-{id}` (or the variable
+/// `KOHARU_OPENAI_COMPATIBLE_{ID}_API_KEY`).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct OpenAiCompatibleEndpoint {
+    /// Lowercase letters, digits and dashes: it prefixes the models of the endpoint and names its
+    /// secret, so it stays the same when the endpoint is renamed.
+    pub id: String,
+    /// What the models of this endpoint are listed under.
+    pub name: String,
+    pub base_url: Option<Url>,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(default)]
 pub struct OpenAiCompatibleConfig {
+    /// The default endpoint: its models and its secret (`openai-compatible`) have no prefix.
     pub base_url: Option<Url>,
+    /// The other endpoints.
+    pub endpoints: Vec<OpenAiCompatibleEndpoint>,
 }
 
 impl Default for OpenAiCompatibleConfig {
@@ -62,7 +81,47 @@ impl Default for OpenAiCompatibleConfig {
             base_url: Some(
                 Url::parse(DEFAULT_BASE_URL).expect("default OpenAI-compatible URL is valid"),
             ),
+            endpoints: Vec::new(),
         }
+    }
+}
+
+/// The name of the secret that holds the API key of the endpoint `id`.
+#[must_use]
+pub fn endpoint_secret_key(id: &str) -> String {
+    format!("openai-compatible-{id}")
+}
+
+/// Whether `id` can name an endpoint: it ends up in a secret name and in model names.
+#[must_use]
+pub fn is_endpoint_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Where a model lives: the server's base URL and secret, and the model's name on it.
+struct Target<'a> {
+    base_url: Option<&'a Url>,
+    secret: String,
+    model: &'a str,
+}
+
+fn target<'a>(config: &'a OpenAiCompatibleConfig, model: &'a str) -> Target<'a> {
+    if let Some((id, name)) = model.split_once(ENDPOINT_SEPARATOR)
+        && let Some(endpoint) = config.endpoints.iter().find(|endpoint| endpoint.id == id)
+    {
+        return Target {
+            base_url: endpoint.base_url.as_ref(),
+            secret: endpoint_secret_key(id),
+            model: name,
+        };
+    }
+    Target {
+        base_url: config.base_url.as_ref(),
+        secret: "openai-compatible".to_owned(),
+        model,
     }
 }
 
@@ -119,7 +178,9 @@ pub(super) async fn chat_json(
     generation: &GenerationConfig,
     chat: Chat,
 ) -> Result<String> {
-    let api_key = koharu_secrets::get("openai-compatible")?;
+    let target = target(config, model);
+    let model = target.model;
+    let api_key = koharu_secrets::get(&target.secret)?;
     let user_content = if chat.images.is_empty() {
         MessageContent::Text(chat.user)
     } else {
@@ -163,7 +224,7 @@ pub(super) async fn chat_json(
         },
     };
     let body = serde_json::to_value(&body).context("failed to encode the request")?;
-    let url = endpoint(config.base_url.as_ref(), "chat/completions");
+    let url = endpoint(target.base_url, "chat/completions");
     let key = format!("{url}|{model}");
     let mut dropped = remembered_drops(&key);
     let response: ChatResponse = loop {
@@ -348,29 +409,64 @@ fn last_translations_object(text: &str) -> Option<&str> {
 }
 
 pub(super) async fn models(client: &Client, config: &OpenAiCompatibleConfig) -> Result<Vec<Model>> {
-    let api_key = koharu_secrets::get("openai-compatible")?;
+    let default = list_models(client, config.base_url.as_ref(), "openai-compatible").await;
+    let mut models = Vec::new();
+    match default {
+        Ok(ids) => models.extend(ids.into_iter().map(|id| Model {
+            provider: Provider::OpenAiCompatible,
+            name: display_name(&id),
+            model: Some(id),
+            quantizations: Vec::new(),
+            vision: true,
+            reasoning: true,
+        })),
+        // With no other endpoint the error is the answer; with others, the default server
+        // (often the one of this machine, which nobody started) must not hide them.
+        Err(error) if config.endpoints.is_empty() => return Err(error),
+        Err(error) => {
+            tracing::debug!(error = %format!("{error:#}"), "the default OpenAI-compatible endpoint listed no models");
+        }
+    }
+    for endpoint in &config.endpoints {
+        match list_models(
+            client,
+            endpoint.base_url.as_ref(),
+            &endpoint_secret_key(&endpoint.id),
+        )
+        .await
+        {
+            Ok(ids) => models.extend(ids.into_iter().map(|id| Model {
+                provider: Provider::OpenAiCompatible,
+                name: format!("{} · {}", endpoint.name, display_name(&id)),
+                model: Some(format!("{}{ENDPOINT_SEPARATOR}{id}", endpoint.id)),
+                quantizations: Vec::new(),
+                vision: true,
+                reasoning: true,
+            })),
+            Err(error) => tracing::warn!(
+                endpoint = %endpoint.id,
+                error = %format!("{error:#}"),
+                "failed to list the models of an OpenAI-compatible endpoint"
+            ),
+        }
+    }
+    Ok(models)
+}
+
+/// The ids of the models a server lists.
+async fn list_models(client: &Client, base_url: Option<&Url>, secret: &str) -> Result<Vec<String>> {
+    let api_key = koharu_secrets::get(secret)?;
     // A hosted server (NVIDIA lists over a hundred models) takes longer than the 5 seconds of
     // the client that discovers local servers.
     let request = client
-        .get(endpoint(config.base_url.as_ref(), "models"))
+        .get(endpoint(base_url, "models"))
         .timeout(Duration::from_secs(30));
     let request = match api_key {
         Some(api_key) => request.bearer_auth(api_key.expose_secret()),
         None => request,
     };
     let response: ModelsResponse = send_json("openai-compatible", request).await?;
-    Ok(response
-        .data
-        .into_iter()
-        .map(|model| Model {
-            provider: Provider::OpenAiCompatible,
-            name: display_name(&model.id),
-            model: Some(model.id),
-            quantizations: Vec::new(),
-            vision: true,
-            reasoning: true,
-        })
-        .collect())
+    Ok(response.data.into_iter().map(|model| model.id).collect())
 }
 
 fn endpoint(base_url: Option<&Url>, suffix: &str) -> String {
@@ -507,6 +603,27 @@ struct ListedModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_of_another_endpoint_is_found_by_its_prefix() {
+        let config = OpenAiCompatibleConfig {
+            endpoints: vec![OpenAiCompatibleEndpoint {
+                id: "nvidia".into(),
+                name: "NVIDIA".into(),
+                base_url: Some(Url::parse("https://integrate.api.nvidia.com/v1").unwrap()),
+            }],
+            ..OpenAiCompatibleConfig::default()
+        };
+        let other = target(&config, "nvidia::meta/llama-3");
+        assert_eq!(other.model, "meta/llama-3");
+        assert_eq!(other.secret, "openai-compatible-nvidia");
+        assert_eq!(other.base_url.unwrap().as_str(), "https://integrate.api.nvidia.com/v1");
+        // A bare name, or a prefix that names no endpoint, is a model of the default one.
+        let plain = target(&config, "llama3:8b");
+        assert_eq!((plain.model, plain.secret.as_str()), ("llama3:8b", "openai-compatible"));
+        assert_eq!(target(&config, "nobody::x").model, "nobody::x");
+        assert!(is_endpoint_id("my-server2") && !is_endpoint_id("My Server") && !is_endpoint_id(""));
+    }
 
     #[test]
     fn endpoint_preserves_base_path() {

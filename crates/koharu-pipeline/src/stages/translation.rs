@@ -39,6 +39,7 @@ pub(super) struct Processor {
 
 impl Processor {
     pub(super) fn new(config: TranslationConfig, translator: Translator) -> Self {
+        translator.set_image_tokens(config.local_image_tokens);
         Self {
             config,
             translator,
@@ -49,9 +50,7 @@ impl Processor {
     }
 
     fn story(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        self.story
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        self.story.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     fn analysis(&self) -> std::sync::MutexGuard<'_, BTreeMap<EntityId, PageAnalysis>> {
@@ -114,7 +113,10 @@ impl Processor {
                 }
             };
             // The boxes carry the same numbers as the OCR lines listed to the model.
-            let boxes: Vec<_> = translatable.iter().map(|&target| texts.boxes[target]).collect();
+            let boxes: Vec<_> = translatable
+                .iter()
+                .map(|&target| texts.boxes[target])
+                .collect();
             let marked = Arc::new(mark_segments(&image, &boxes, 0));
             let segments = translatable
                 .iter()
@@ -133,7 +135,13 @@ impl Processor {
         }
         match self
             .translator
-            .analyze_work(project, self.config.target_language, selection, &pages, stop)
+            .analyze_work(
+                project,
+                self.config.target_language,
+                selection,
+                &pages,
+                stop,
+            )
             .await
         {
             Ok(results) => {
@@ -237,8 +245,7 @@ impl StageProcessor for Processor {
             }
             let text = match translations.remove(&entity) {
                 Some(text) => clean_translation(&source, &text),
-                None => silent_text(&source)
-                    .unwrap_or_else(|| clean_translation(&source, &source)),
+                None => silent_text(&source).unwrap_or_else(|| clean_translation(&source, &source)),
             };
             edit.set(
                 entity,
@@ -284,7 +291,10 @@ impl Processor {
             && self.translator.polish_enabled()
         {
             let translatable = current.translatable();
-            let boxes: Vec<_> = translatable.iter().map(|&target| current.boxes[target]).collect();
+            let boxes: Vec<_> = translatable
+                .iter()
+                .map(|&target| current.boxes[target])
+                .collect();
             let picture = input
                 .images
                 .get(&input.scene, input.page, "source")
@@ -311,7 +321,9 @@ impl Processor {
                         .collect();
                     return Ok((Provider::OpenAiCompatible.into(), own));
                 }
-                Ok(_) => tracing::warn!("no final translation for this page; it is translated the old way"),
+                Ok(_) => tracing::warn!(
+                    "no final translation for this page; it is translated the old way"
+                ),
                 Err(error) => {
                     tracing::warn!(error = %format!("{error:#}"), "final translation failed; the page is translated the old way");
                 }
@@ -362,8 +374,15 @@ impl Processor {
         for (index, texts) in pages.iter().enumerate() {
             let translatable = texts.translatable();
             if with_images {
-                let boxes: Vec<_> = translatable.iter().map(|&target| texts.boxes[target]).collect();
-                marked.push(Arc::new(mark_segments(&images[index], &boxes, segments.len())));
+                let boxes: Vec<_> = translatable
+                    .iter()
+                    .map(|&target| texts.boxes[target])
+                    .collect();
+                marked.push(Arc::new(mark_segments(
+                    &images[index],
+                    &boxes,
+                    segments.len(),
+                )));
             }
             for &target in &translatable {
                 segments.push(texts.targets[target].1.clone());
@@ -405,13 +424,22 @@ impl Processor {
         if !instructions.is_empty() {
             request = request.with_instructions(instructions);
         }
+        request = request.with_image_side(self.config.image_max_side);
+        // A local model that reads the pages writes the summary of the work in the same pass as
+        // the translations: the pages are read once.
+        if with_images
+            && self.config.context_summary_chars > 0
+            && self.config.model.provider == Provider::Local
+        {
+            request = request.with_summary(self.config.context_summary_chars);
+        }
+        self.translator.take_story_update();
         if let Some(review) = &self.config.review {
             request = request.with_review(review.clone());
         }
         if with_images && let Some(story) = self.story().clone() {
             request = request.with_story(story);
         }
-        let round_images = marked.clone();
         if with_images {
             request = if marked.len() > 1 {
                 request.with_pages(marked, segment_pages)
@@ -466,24 +494,29 @@ impl Processor {
         // next request to be sent with. A failure keeps the summary of before: it is a help, and
         // the translation is made without it.
         if with_images && self.config.context_summary_chars > 0 {
+            // The model wrote it with the translations (a local model), or it is written now.
+            let written = self.translator.take_story_update();
             let previous = self.story().clone();
-            match self
-                .translator
-                .summarize_story(
-                    &self.config.model,
-                    self.config.generation,
-                    self.config.target_language,
-                    previous.as_deref(),
-                    &round_images,
-                    &round,
-                    self.config.context_summary_chars,
-                )
-                .await
-            {
-                Ok(Some(story)) => *self.story() = Some(story),
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "could not update the summary of the work; keeping the earlier one");
+            if let Some(story) = written {
+                *self.story() = Some(story);
+            } else {
+                match self
+                    .translator
+                    .summarize_story(
+                        &self.config.model,
+                        self.config.generation,
+                        self.config.target_language,
+                        previous.as_deref(),
+                        &round,
+                        self.config.context_summary_chars,
+                    )
+                    .await
+                {
+                    Ok(Some(story)) => *self.story() = Some(story),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "could not update the summary of the work; keeping the earlier one");
+                    }
                 }
             }
         }
@@ -539,8 +572,8 @@ fn page_texts(
 /// dots of every kind and the placeholder glyphs OCR emits for them.
 const SILENCE_CHARACTERS: [char; 17] = [
     '\u{2026}', '\u{22ef}', '\u{2025}', '.', '\u{30fb}', '\u{ff65}', '\u{b7}', '\u{3002}',
-    '\u{ff0e}', '\u{3001}', '\u{ff64}', '\u{2610}', '\u{25a1}', '\u{25a2}', '\u{25a3}',
-    '\u{25af}', '\u{fffd}',
+    '\u{ff0e}', '\u{3001}', '\u{ff64}', '\u{2610}', '\u{25a1}', '\u{25a2}', '\u{25a3}', '\u{25af}',
+    '\u{fffd}',
 ];
 
 /// A bubble that holds only dots or placeholders becomes a plain ellipsis, which every font
@@ -607,16 +640,36 @@ fn bounds(geometry: &Geometry) -> Option<[f64; 4]> {
 
 /// 5x7 dot patterns of the digits, used to tag the boxes without needing a font.
 const DIGITS: [[&str; 7]; 10] = [
-    ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
-    ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
-    ["01110", "10001", "00001", "00010", "00100", "01000", "11111"],
-    ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
-    ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
-    ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
-    ["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
-    ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
-    ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
-    ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
+    [
+        "01110", "10001", "10011", "10101", "11001", "10001", "01110",
+    ],
+    [
+        "00100", "01100", "00100", "00100", "00100", "00100", "01110",
+    ],
+    [
+        "01110", "10001", "00001", "00010", "00100", "01000", "11111",
+    ],
+    [
+        "11110", "00001", "00001", "01110", "00001", "00001", "11110",
+    ],
+    [
+        "00010", "00110", "01010", "10010", "11111", "00010", "00010",
+    ],
+    [
+        "11111", "10000", "11110", "00001", "00001", "10001", "01110",
+    ],
+    [
+        "00110", "01000", "10000", "11110", "10001", "10001", "01110",
+    ],
+    [
+        "11111", "00001", "00010", "00100", "01000", "01000", "01000",
+    ],
+    [
+        "01110", "10001", "10001", "01110", "10001", "10001", "01110",
+    ],
+    [
+        "01110", "10001", "10001", "01111", "00001", "00010", "01100",
+    ],
 ];
 
 /// A copy of the page with a red outline around every segment's box and a tag with the
@@ -646,7 +699,12 @@ fn mark_segments(
         let (box_width, box_height) = ((right - left) as u32, (bottom - top) as u32);
         let outer_width = box_width + 2 * thickness as u32;
         for (x, y, w, h) in [
-            (left - thickness, top - thickness, outer_width, thickness as u32),
+            (
+                left - thickness,
+                top - thickness,
+                outer_width,
+                thickness as u32,
+            ),
             (left - thickness, bottom, outer_width, thickness as u32),
             (left - thickness, top, thickness as u32, box_height),
             (right, top, thickness as u32, box_height),
@@ -737,9 +795,7 @@ fn clean_translation(source: &str, text: &str) -> String {
         .filter_map(|character| match character {
             '\n' => Some('\n'),
             '\r' => None,
-            character if strip_separators && SEPARATOR_CHARACTERS.contains(&character) => {
-                Some(' ')
-            }
+            character if strip_separators && SEPARATOR_CHARACTERS.contains(&character) => Some(' '),
             '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{fffd}' => None,
             character if character.is_control() => Some(' '),
             character => Some(character),
@@ -769,7 +825,11 @@ mod tests {
         let page = DynamicImage::ImageRgba8(RgbaImage::from_pixel(400, 400, white));
         let marked = mark_segments(
             &page,
-            &[Some([100.0, 100.0, 200.0, 200.0]), None, Some([150.0, 0.0, 250.0, 60.0])],
+            &[
+                Some([100.0, 100.0, 200.0, 200.0]),
+                None,
+                Some([150.0, 0.0, 250.0, 60.0]),
+            ],
             0,
         );
         assert_eq!(marked.dimensions(), (400, 400));
@@ -789,7 +849,10 @@ mod tests {
         let page = DynamicImage::ImageRgba8(RgbaImage::new(50, 50));
         let marked = mark_segments(
             &page,
-            &[Some([-30.0, -30.0, 500.0, 500.0]), Some([10.0, 10.0, 10.0, 10.0])],
+            &[
+                Some([-30.0, -30.0, 500.0, 500.0]),
+                Some([10.0, 10.0, 10.0, 10.0]),
+            ],
             0,
         );
         assert_eq!(marked.dimensions(), (50, 50));
@@ -812,7 +875,10 @@ mod tests {
         let ellipsis = Some("\u{2026}".to_owned());
         assert_eq!(silent_text("\u{2026}"), ellipsis);
         assert_eq!(silent_text("\u{2026}\u{2026}"), ellipsis);
-        assert_eq!(silent_text("\u{30fb}\u{30fb}\u{30fb}\u{30fb}\u{30fb}\u{30fb}"), ellipsis);
+        assert_eq!(
+            silent_text("\u{30fb}\u{30fb}\u{30fb}\u{30fb}\u{30fb}\u{30fb}"),
+            ellipsis
+        );
         assert_eq!(silent_text("\u{25af}\u{25af}\u{25af}"), ellipsis);
         assert_eq!(silent_text("...."), ellipsis);
         // A single dot, real text and other punctuation stay as they are.
@@ -838,10 +904,16 @@ mod tests {
 
     #[test]
     fn parenthetical_notes_are_removed_unless_the_source_has_parentheses() {
-        assert_eq!(clean_translation("ポイ", "Vứt\n(tên SFX/hành động-thả)"), "Vứt");
+        assert_eq!(
+            clean_translation("ポイ", "Vứt\n(tên SFX/hành động-thả)"),
+            "Vứt"
+        );
         assert_eq!(clean_translation("（笑）", "(cười)"), "(cười)");
         assert_eq!(clean_translation("ポイ", "(ghi chú)"), "(ghi chú)");
-        assert_eq!(clean_translation("ポイ", "Vứt (chưa đóng"), "Vứt (chưa đóng");
+        assert_eq!(
+            clean_translation("ポイ", "Vứt (chưa đóng"),
+            "Vứt (chưa đóng"
+        );
     }
 
     #[test]

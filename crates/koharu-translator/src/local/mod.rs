@@ -31,7 +31,9 @@ const TOKENS_PER_SEGMENT: usize = 60;
 /// A page image costs about this many tokens at most. Encoding the image is the slowest part
 /// of a page on a CPU and the cost grows with the token count; the image only has to show who
 /// speaks, because the text comes from the OCR.
-const IMAGE_MAX_TOKENS: i32 = 700;
+/// The most tokens one page image may take (the model reads it at the resolution that fits),
+/// unless the settings say otherwise: see `Translator::set_image_tokens`.
+pub const DEFAULT_IMAGE_TOKENS: u32 = 700;
 
 /// The partial output is checked for a repetition loop every 16 generated tokens.
 const LOOP_CHECK_MASK: usize = 15;
@@ -53,10 +55,16 @@ fn stop_on_loop(chunk: TokenChunk<'_>) -> anyhow::Result<GenerationControl> {
 pub struct LocalTranslator {
     descriptor: LocalModelDescriptor,
     llm: Arc<Llm>,
+    /// The summary the model wrote with the translations of the last request that asked for it.
+    summary: std::sync::Mutex<Option<String>>,
 }
 
 impl LocalTranslator {
-    pub async fn load(device: Device, selection: &ModelSelection) -> Result<Self> {
+    pub async fn load(
+        device: Device,
+        selection: &ModelSelection,
+        image_tokens: u32,
+    ) -> Result<Self> {
         let model = selection
             .model
             .as_deref()
@@ -70,7 +78,7 @@ impl LocalTranslator {
         let options = LoadOptions {
             mtmd: resolved
                 .projector
-                .map(|projector| MtmdOptions::new(projector).with_image_token_range(-1, IMAGE_MAX_TOKENS)),
+                .map(|projector| MtmdOptions::new(projector).with_image_token_range(-1, i32::try_from(image_tokens.clamp(64, 4096)).unwrap_or(700))),
             ..LoadOptions::default()
         };
         let llm = Llm::load_with_options(device, resolved.model, options)
@@ -85,7 +93,17 @@ impl LocalTranslator {
         Ok(Self {
             descriptor,
             llm: Arc::new(llm),
+            summary: std::sync::Mutex::default(),
         })
+    }
+
+    /// The summary the model wrote with the translations of the last request, if it was asked
+    /// to; empties the record.
+    pub(crate) fn take_summary(&self) -> Option<String> {
+        self.summary
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
     }
 
     pub(crate) async fn translate(
@@ -157,14 +175,19 @@ impl LocalTranslator {
     ) -> Result<(Vec<String>, Vec<usize>)> {
         let images = request.images();
         let (prompt, shared_prefix) = self.render_prompt(request, reasoning)?;
-        let schema = prompt::output_schema(request.segments.len());
+        let schema = prompt::output_schema_with_summary(
+            request.segments.len(),
+            request.summarize.is_some(),
+        );
         let llm = Arc::clone(&self.llm);
         let mut options = options.clone();
         // Each segment needs room for its id and its text, so a request with
         // many segments (several pages) must not be cut off by the single page limit.
         options.max_tokens = options
             .max_tokens
-            .max(request.segments.len() * TOKENS_PER_SEGMENT + 64);
+            .max(request.segments.len() * TOKENS_PER_SEGMENT + 64)
+            // The summary is written after the translations: it needs room of its own.
+            + request.summarize.map_or(0, |chars| chars / 2 + 64);
         let output = tokio_rayon::spawn(move || {
             // The instructions at the start of the prompt are the same on every page: the model
             // reads them once and keeps what it computed.
@@ -185,6 +208,12 @@ impl LocalTranslator {
             "local generation finished"
         );
         tracing::debug!(parent: None, response = %output.text, "local translation response");
+        if request.summarize.is_some() {
+            *self
+                .summary
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = prompt::parse_summary(&output.text);
+        }
         Ok(prompt::parse_translations(
             "local",
             &output.text,

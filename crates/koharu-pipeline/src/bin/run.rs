@@ -126,6 +126,8 @@ impl Arguments {
                 analysis: None,
                 review: None,
                 batch_pages: 1,
+                image_max_side: 2048,
+                local_image_tokens: 700,
                 context_summary_chars: 1500,
                 max_segments: 40,
                 target_language: self.target_language,

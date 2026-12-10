@@ -499,7 +499,32 @@ export type ModelSelection = {
 export type OcrModel = { model: "paddleocr-vl-1.6" } | { model: "manga-ocr" } | { model: "manga-ocr-ar" } | { model: "baberu-ocr" } | { model: "hayai-ocr" } | { model: "hayai-ocr-v2.7" } | { model: "pp-ocrv6-manga" };
 
 export type OpenAiCompatibleConfig = {
+	/**
+	 * The default endpoint: its models and its secret (`openai-compatible`) have no prefix.
+	 */
 	base_url?: string | null,
+	/**
+	 * The other endpoints.
+	 */
+	endpoints?: OpenAiCompatibleEndpoint[],
+};
+
+/**
+ * An OpenAI-compatible server besides the default one. Its models are listed as
+ * `{id}::{model}`; its API key is the secret `openai-compatible-{id}` (or the variable
+ * `KOHARU_OPENAI_COMPATIBLE_{ID}_API_KEY`).
+ */
+export type OpenAiCompatibleEndpoint = {
+	/**
+	 * Lowercase letters, digits and dashes: it prefixes the models of the endpoint and names its
+	 * secret, so it stays the same when the endpoint is renamed.
+	 */
+	id: string,
+	/**
+	 * What the models of this endpoint are listed under.
+	 */
+	name: string,
+	base_url: string | null,
 };
 
 export type OpenAiConfig = Record<string, never>;
@@ -592,6 +617,16 @@ export type ProviderPreference = {
 	name: string,
 	config: ProviderConfig,
 	credential: CredentialInput | null,
+	/**
+	 * The API key of each extra endpoint of the OpenAI-compatible provider, by endpoint id.
+	 * Empty for every other provider.
+	 */
+	endpoint_credentials: EndpointCredential[],
+};
+
+export type EndpointCredential = {
+	id: string,
+	credential: CredentialInput,
 };
 
 export type ProviderPreferences = {
@@ -684,6 +719,18 @@ export type TranslationConfig = {
 	 * all the pages follow in the text. 1 is a page at a time.
 	 */
 	batch_pages: number,
+	/**
+	 * The longest side, in pixels, the page images are shrunk to before they are sent to the
+	 * translation model. A larger side keeps small lettering sharp and makes every request
+	 * bigger.
+	 */
+	image_max_side: number,
+	/**
+	 * The most tokens one page image may take for a local model (the model reads the page at
+	 * the resolution that fits): the real limit of how sharp a local model sees a page. A
+	 * higher value costs memory and time on every page of a request. Local models only.
+	 */
+	local_image_tokens: number,
 	/**
 	 * The longest summary of the pages translated before a request, in characters, sent with
 	 * it when it carries pictures: after every request the model writes the summary again, to

@@ -27,7 +27,9 @@ pub use grok::GrokConfig;
 pub use lm_studio::LmStudioConfig;
 pub use minimax::MiniMaxConfig;
 pub use openai::OpenAiConfig;
-pub use openai_compatible::OpenAiCompatibleConfig;
+pub use openai_compatible::{
+    OpenAiCompatibleConfig, OpenAiCompatibleEndpoint, endpoint_secret_key, is_endpoint_id,
+};
 pub(crate) use openai_compatible::Chat;
 pub use usage::{TokenUsage, Tokens, reset_token_usage, token_usage};
 pub use openrouter::OpenRouterConfig;

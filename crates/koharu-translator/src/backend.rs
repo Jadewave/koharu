@@ -7,7 +7,8 @@ use image::{DynamicImage, ImageEncoder, RgbImage, codecs::jpeg::JpegEncoder};
 
 use crate::Language;
 
-const MAX_IMAGE_DIMENSION: u32 = 2048;
+/// The longest side, in pixels, the page images of a request are shrunk to unless it says otherwise.
+pub const DEFAULT_IMAGE_SIDE: u32 = 2048;
 const JPEG_QUALITY: u8 = 88;
 
 /// The words a line must use for "I" and "you", as the notes of the analysis decided them for
@@ -37,6 +38,12 @@ pub struct TranslationRequest {
     pub segment_pages: Vec<usize>,
     /// The summary of the whole work translated before this request, for context only.
     pub story: Option<String>,
+    /// The longest side, in pixels, the page images are shrunk to before they are sent.
+    pub image_side: u32,
+    /// Asks the model to write, with the translations, the summary of the work so far (at most
+    /// this many characters), so that the pages are read once for both. Only the local model
+    /// does it; the others have the summary written by a request of its own.
+    pub summarize: Option<usize>,
     /// The model that reviews the words of address once the request is translated.
     pub review: Option<crate::ReviewSelection>,
     /// For each segment, the words its notes decided for it (`None` where the notes give none).
@@ -65,6 +72,8 @@ impl TranslationRequest {
             segment_pages: Vec::new(),
             story: None,
             review: None,
+            image_side: DEFAULT_IMAGE_SIDE,
+            summarize: None,
             pairs: Vec::new(),
             drafts: Vec::new(),
         }
@@ -108,6 +117,20 @@ impl TranslationRequest {
     #[must_use]
     pub fn with_story(mut self, story: impl Into<String>) -> Self {
         self.story = Some(story.into());
+        self
+    }
+
+    /// Has the model write the summary of the work with the translations (see `summarize`).
+    #[must_use]
+    pub fn with_summary(mut self, max_chars: usize) -> Self {
+        self.summarize = Some(max_chars);
+        self
+    }
+
+    /// Sets the longest side, in pixels, the page images are shrunk to before they are sent.
+    #[must_use]
+    pub fn with_image_side(mut self, side: u32) -> Self {
+        self.image_side = side.max(256);
         self
     }
 
@@ -177,6 +200,9 @@ impl TranslationRequest {
         if self.drafts.len() == self.segments.len() {
             subset.drafts = indices.iter().map(|&index| self.drafts[index].clone()).collect();
         }
+        // The summary belongs to the whole request: a retry of some of its lines must not
+        // write another one over it.
+        subset.summarize = None;
         subset
     }
 
@@ -195,10 +221,10 @@ impl TranslationRequest {
 
     pub(crate) fn prepare_image(&mut self) -> anyhow::Result<()> {
         if let Some(image) = self.image.as_ref() {
-            self.image = Some(shrink(image)?);
+            self.image = Some(shrink_to(image, self.image_side)?);
         }
         for image in &mut self.page_images {
-            *image = shrink(image)?;
+            *image = shrink_to(image, self.image_side)?;
         }
         Ok(())
     }
@@ -207,11 +233,6 @@ impl TranslationRequest {
         self.drop_images();
         self.segment_pages.clear();
     }
-}
-
-/// The image scaled down so that its longest side is at most `MAX_IMAGE_DIMENSION`.
-fn shrink(image: &Arc<DynamicImage>) -> anyhow::Result<Arc<DynamicImage>> {
-    shrink_to(image, MAX_IMAGE_DIMENSION)
 }
 
 /// The image scaled down so that its longest side is at most `maximum` pixels.

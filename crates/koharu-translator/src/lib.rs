@@ -28,7 +28,10 @@ use error::{Error, Result};
 use local::LocalTranslator;
 
 pub use analysis::{AnalysisConfig, AnalysisModel, AnalysisPage, AnalysisSelection, PageAnalysis};
-pub use remote::{TokenUsage, Tokens};
+pub use remote::{
+    OpenAiCompatibleConfig, OpenAiCompatibleEndpoint, TokenUsage, Tokens, endpoint_secret_key,
+    is_endpoint_id,
+};
 pub use backend::{ExpectedPair, GlossaryEntry, TranslationContext, TranslationRequest};
 pub use review::ReviewSelection;
 pub use story::StoryLine;
@@ -286,21 +289,47 @@ pub struct Translator {
     story: Arc<std::sync::Mutex<polish::Story>>,
     client: reqwest::Client,
     device: Device,
+    /// The most tokens a page image may take for a local model that reads pictures.
+    image_tokens: Arc<std::sync::atomic::AtomicU32>,
+    /// The summary of the work a local model wrote with its last translation, for the pipeline
+    /// to take (see `take_story_update`).
+    story_update: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 struct LoadedLocal {
     model: Option<String>,
     quantization: Option<String>,
+    image_tokens: u32,
     translator: Arc<LocalTranslator>,
 }
 
 impl LoadedLocal {
-    fn matches(&self, selection: &ModelSelection) -> bool {
-        self.model == selection.model && self.quantization == selection.quantization
+    fn matches(&self, selection: &ModelSelection, image_tokens: u32) -> bool {
+        self.model == selection.model
+            && self.quantization == selection.quantization
+            && self.image_tokens == image_tokens
     }
 }
 
 impl Translator {
+    /// The summary of the work the model wrote with its last translation, when the request asked
+    /// for it (`TranslationRequest::with_summary`); empties the record. None when it was not
+    /// asked, or did not write one: the summary is then written by `summarize_story`.
+    pub fn take_story_update(&self) -> Option<String> {
+        self.story_update
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
+    /// Sets the most tokens a page image may take for a local model that reads pictures: the
+    /// higher it is, the sharper the pages are read and the more memory and time every request
+    /// takes. A model already loaded with another value is loaded again at its next use.
+    pub fn set_image_tokens(&self, tokens: u32) {
+        self.image_tokens
+            .store(tokens, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The tokens the models of the providers have used (by provider and model) since the last
     /// `reset_token_usage`: the analysis, the translations and the glossary included. The local
     /// model uses no provider and is not counted.
@@ -328,6 +357,10 @@ impl Translator {
             story: Arc::new(std::sync::Mutex::new(polish::Story::default())),
             client: koharu_runtime::http_client()?,
             device,
+            image_tokens: Arc::new(std::sync::atomic::AtomicU32::new(
+                local::DEFAULT_IMAGE_TOKENS,
+            )),
+            story_update: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -1054,11 +1087,17 @@ impl Translator {
         request: &TranslationRequest,
     ) -> anyhow::Result<Vec<String>> {
         if selection.provider == Provider::Local {
-            Ok(self
-                .local(selection)
-                .await?
-                .translate(request.clone(), generation)
-                .await?)
+            let local = self.local(selection).await?;
+            let translated = local.translate(request.clone(), generation).await?;
+            let summary = local.take_summary();
+            if let (Some(max_chars), Some(summary)) = (request.summarize, summary) {
+                *self
+                    .story_update
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) =
+                    Some(story::clip(&summary, max_chars));
+            }
+            Ok(translated)
         } else {
             let providers = self.providers.read()?.clone();
             Ok(remote::translate(&self.client, &providers, selection, &generation, request).await?)
@@ -1092,15 +1131,19 @@ impl Translator {
         slot: &tokio::sync::Mutex<Option<LoadedLocal>>,
         selection: &ModelSelection,
     ) -> Result<Arc<LocalTranslator>> {
+        let image_tokens = self.image_tokens.load(std::sync::atomic::Ordering::Relaxed);
         let mut loaded = slot.lock().await;
         if loaded
             .as_ref()
-            .is_none_or(|loaded| !loaded.matches(selection))
+            .is_none_or(|loaded| !loaded.matches(selection, image_tokens))
         {
             *loaded = Some(LoadedLocal {
                 model: selection.model.clone(),
                 quantization: selection.quantization.clone(),
-                translator: Arc::new(LocalTranslator::load(self.device.clone(), selection).await?),
+                image_tokens,
+                translator: Arc::new(
+                    LocalTranslator::load(self.device.clone(), selection, image_tokens).await?,
+                ),
             });
         }
         Ok(Arc::clone(

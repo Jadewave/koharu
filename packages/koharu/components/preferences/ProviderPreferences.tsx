@@ -1,6 +1,6 @@
 'use client'
 
-import { Eraser } from 'lucide-react'
+import { Eraser, Plus, Trash2 } from 'lucide-react'
 import { useEffect, useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -12,6 +12,7 @@ import {
 } from '@/components/preferences/PreferenceFields'
 import type {
   CredentialInput,
+  OpenAiCompatibleEndpoint,
   ProviderConfig,
   ProviderPreference,
   ProviderPreferences as ProviderSettings,
@@ -76,11 +77,118 @@ export function ProviderPreferences({
                   }
                 />
               )}
+              {entry.config.provider === 'openai-compatible' && (
+                <EndpointsEditor
+                  entry={entry}
+                  onChange={(next) => onChange(replaceEntry(value, next))}
+                />
+              )}
             </div>
           </PreferenceRow>
         ))}
       </PreferenceSection>
     </PreferencePage>
+  )
+}
+
+const EMPTY_CREDENTIAL: CredentialInput = { configured: false, value: null, clear: false }
+
+/** The other OpenAI-compatible servers: a name, an address and an API key each. */
+function EndpointsEditor({
+  entry,
+  onChange,
+}: {
+  entry: ProviderPreference
+  onChange: (entry: ProviderPreference) => void
+}) {
+  const { t } = useTranslation()
+  if (entry.config.provider !== 'openai-compatible') return null
+  const config = entry.config
+  const endpoints = config.settings.endpoints ?? []
+  const credentialOf = (id: string): CredentialInput =>
+    entry.endpoint_credentials.find((item) => item.id === id)?.credential ?? EMPTY_CREDENTIAL
+  const save = (
+    next: OpenAiCompatibleEndpoint[],
+    credentials = entry.endpoint_credentials,
+  ): void =>
+    onChange({
+      ...entry,
+      config: { ...config, settings: { ...config.settings, endpoints: next } },
+      endpoint_credentials: credentials,
+    })
+  const add = (): void => {
+    let number = endpoints.length + 1
+    while (endpoints.some((endpoint) => endpoint.id === `endpoint-${number}`)) number += 1
+    save(
+      [...endpoints, { id: `endpoint-${number}`, name: `Endpoint ${number}`, base_url: null }],
+      [...entry.endpoint_credentials, { id: `endpoint-${number}`, credential: EMPTY_CREDENTIAL }],
+    )
+  }
+  return (
+    <div className='grid gap-2'>
+      <div className='text-[10px] text-muted-foreground'>
+        {t('settings.providers.endpointsDescription')}
+      </div>
+      {endpoints.map((endpoint) => (
+        <div key={endpoint.id} className='grid gap-2 rounded-md border border-border/60 p-2'>
+          <div className='flex items-end gap-2'>
+            <div className='min-w-0 flex-1'>
+              <TextField
+                label={t('settings.providers.endpointName')}
+                value={endpoint.name}
+                onChange={(name) =>
+                  save(endpoints.map((item) => (item.id === endpoint.id ? { ...item, name } : item)))
+                }
+              />
+            </div>
+            <Button
+              type='button'
+              variant='outline'
+              size='icon'
+              aria-label={t('settings.providers.removeEndpoint', { name: endpoint.name })}
+              onClick={() =>
+                save(
+                  endpoints.filter((item) => item.id !== endpoint.id),
+                  entry.endpoint_credentials.filter((item) => item.id !== endpoint.id),
+                )
+              }
+            >
+              <Trash2 />
+            </Button>
+          </div>
+          <TextField
+            label={t('model.baseUrl')}
+            type='url'
+            value={endpoint.base_url ?? ''}
+            onChange={(base_url) =>
+              save(
+                endpoints.map((item) =>
+                  item.id === endpoint.id ? { ...item, base_url: base_url || null } : item,
+                ),
+              )
+            }
+          />
+          <CredentialField
+            label={endpoint.name}
+            value={credentialOf(endpoint.id)}
+            onChange={(credential) =>
+              save(
+                endpoints,
+                entry.endpoint_credentials.some((item) => item.id === endpoint.id)
+                  ? entry.endpoint_credentials.map((item) =>
+                      item.id === endpoint.id ? { ...item, credential } : item,
+                    )
+                  : [...entry.endpoint_credentials, { id: endpoint.id, credential }],
+              )
+            }
+          />
+        </div>
+      ))}
+      <Button type='button' variant='outline' size='sm' className='w-fit' onClick={add}>
+        <Plus />
+        {t('settings.providers.addEndpoint')}
+      </Button>
+    </div>
   )
 }
 

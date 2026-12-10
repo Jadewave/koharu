@@ -124,6 +124,35 @@ export function TranslationPreferences({
           />
         </PreferenceRow>
         <PreferenceRow
+          title={t('settings.translation.imageMaxSide')}
+          description={t('settings.translation.imageMaxSideDescription')}
+        >
+          <NumberField
+            label={t('settings.translation.imageMaxSide')}
+            value={value.image_max_side}
+            min={256}
+            step={256}
+            onChange={(image_max_side) =>
+              onChange({ ...value, image_max_side: image_max_side ?? 2048 })
+            }
+          />
+        </PreferenceRow>
+        <PreferenceRow
+          title={t('settings.translation.localImageTokens')}
+          description={t('settings.translation.localImageTokensDescription')}
+        >
+          <NumberField
+            label={t('settings.translation.localImageTokens')}
+            value={value.local_image_tokens}
+            min={64}
+            max={4096}
+            step={100}
+            onChange={(local_image_tokens) =>
+              onChange({ ...value, local_image_tokens: local_image_tokens ?? 700 })
+            }
+          />
+        </PreferenceRow>
+        <PreferenceRow
           title={t('settings.translation.contextSummaryChars')}
           description={t('settings.translation.contextSummaryCharsDescription')}
         >

@@ -209,6 +209,14 @@ pub struct TranslationConfig {
     /// page goes as an image whose outlines carry the numbers of its OCR lines, and the lines of
     /// all the pages follow in the text. 1 is a page at a time.
     pub batch_pages: usize,
+    /// The longest side, in pixels, the page images are shrunk to before they are sent to the
+    /// translation model. A larger side keeps small lettering sharp and makes every request
+    /// bigger.
+    pub image_max_side: u32,
+    /// The most tokens one page image may take for a local model (the model reads the page at
+    /// the resolution that fits): the real limit of how sharp a local model sees a page. A
+    /// higher value costs memory and time on every page of a request. Local models only.
+    pub local_image_tokens: u32,
     /// The longest summary of the pages translated before a request, in characters, sent with
     /// it when it carries pictures: after every request the model writes the summary again, to
     /// cover the pages it has just translated, so each request knows the whole work until then.
@@ -231,6 +239,8 @@ impl Default for TranslationConfig {
             analysis: None,
             review: None,
             batch_pages: 1,
+            image_max_side: 2048,
+            local_image_tokens: 700,
             context_summary_chars: 1500,
             max_segments: 40,
             target_language: Language::English,

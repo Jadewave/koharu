@@ -508,6 +508,12 @@ pub(crate) fn snippet(text: &str) -> String {
 }
 
 pub(crate) fn output_schema(expected: usize) -> Value {
+    output_schema_with_summary(expected, false)
+}
+
+/// The schema of the translations; with `summary`, the object also holds a `summary` string
+/// after them, so that the model writes it knowing what it has just translated.
+pub(crate) fn output_schema_with_summary(expected: usize, summary: bool) -> Value {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "id".to_owned(),
@@ -527,24 +533,72 @@ pub(crate) fn output_schema(expected: usize) -> Value {
         }),
     );
     required.push(json!("text"));
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "translations".to_owned(),
+        json!({
+            "type": "array",
+            "minItems": expected,
+            "maxItems": expected,
+            "items": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false
+            }
+        }),
+    );
+    let mut root_required = vec![json!("translations")];
+    if summary {
+        root.insert(
+            "summary".to_owned(),
+            json!({
+                "type": "string",
+                "description": "The summary of the whole work so far, updated with these pages."
+            }),
+        );
+        root_required.push(json!("summary"));
+    }
     json!({
         "type": "object",
-        "properties": {
-            "translations": {
-                "type": "array",
-                "minItems": expected,
-                "maxItems": expected,
-                "items": {
-                    "type": "object",
-                    "properties": properties,
-                    "required": required,
-                    "additionalProperties": false
-                }
-            }
-        },
-        "required": ["translations"],
+        "properties": root,
+        "required": root_required,
         "additionalProperties": false
     })
+}
+
+/// The `summary` a response holds, even when the response was cut off inside it. The summary
+/// comes after the translations, so a cut response may have none.
+pub(crate) fn parse_summary(text: &str) -> Option<String> {
+    let at = text.rfind("\"summary\"")?;
+    let rest = text[at + "\"summary\"".len()..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    let mut summary = String::new();
+    let mut chars = rest.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '"' => break,
+            '\\' => match chars.next()? {
+                'n' | 't' | 'r' => summary.push(' '),
+                'u' => {
+                    let code: String = chars.by_ref().take(4).collect();
+                    summary.push(
+                        u32::from_str_radix(&code, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .unwrap_or(' '),
+                    );
+                }
+                other => summary.push(other),
+            },
+            other => summary.push(other),
+        }
+    }
+    let summary = summary.trim();
+    (!summary.is_empty()).then(|| summary.to_owned())
 }
 
 /// The instructions that stay the same from page to page of a run. They come first in the
@@ -649,6 +703,13 @@ fn translation_rules(request: &TranslationRequest) -> String {
             Story so far:
             The input carries `story_so_far`: a summary of everything translated before these pages. It is context only and is not to be translated. Use it to know who the characters are, how they are related and address each other, and what has happened, so that these pages are read in their place in the story, and keep the names and terms it uses.
         "}.trim_end());
+    }
+    if let Some(max_chars) = request.summarize {
+        prompt.push_str("\n\n");
+        prompt.push_str(&format!(
+            "Summary:\nThe JSON object has a second key, `summary`, written after `translations`. Write in it the summary of the whole work translated so far, brought up to date with these pages: `story_so_far` is the summary until now (it may be missing for the first pages), and what you see and read on these pages is what to add. Cover who the characters are (by name, or by how they look while they have none) and how they are related and address each other, where and when things happen, what has happened and what is going on now. Keep every name and term as your translations write it, and do not invent anything the pages do not show. Write it in the target language, in plain sentences, at most {max_chars} characters (aim for about {aim}; anything past {max_chars} is cut off): when it gets too long, shorten the oldest events first and keep the characters and their relations.",
+            aim = max_chars * 9 / 10,
+        ));
     }
     if request.has_drafts() {
         prompt.push_str("\n\n");
@@ -1026,6 +1087,40 @@ mod tests {
         let blank = || std::sync::Arc::new(image::DynamicImage::new_rgb8(1, 1));
         TranslationRequest::new(["a", "b", "c"], language)
             .with_pages(vec![blank(), blank()], vec![0, 0, 1])
+    }
+
+    #[test]
+    fn the_summary_is_written_after_the_translations_and_read_back() {
+        let schema = output_schema_with_summary(2, true);
+        let keys: Vec<&str> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["translations", "summary"]);
+        assert_eq!(schema["required"], json!(["translations", "summary"]));
+        assert!(output_schema(2)["properties"].get("summary").is_none());
+
+        let whole = r#"{"translations":[{"id":0,"text":"a"}],"summary":"Mai \"đi\" học.\nXong."}"#;
+        assert_eq!(parse_summary(whole).as_deref(), Some("Mai \"đi\" học. Xong."));
+        // Cut off inside the summary: what was written is kept.
+        let cut = r#"{"translations":[{"id":0,"text":"a"}],"summary":"Mai đi"#;
+        assert_eq!(parse_summary(cut).as_deref(), Some("Mai đi"));
+        // Cut off before it, or never asked for: none.
+        assert_eq!(parse_summary(r#"{"translations":[{"id":0,"te"#), None);
+        assert_eq!(parse_summary(r#"{"translations":[],"summary":""}"#), None);
+    }
+
+    #[test]
+    fn a_request_that_asks_for_the_summary_says_so_in_its_prompt() {
+        let plain = TranslationRequest::new(["a"], Language::English);
+        assert!(!prompts(&plain).unwrap().0.contains("`summary`"));
+        let asked = plain.with_summary(3000);
+        let (system, _) = prompts(&asked).unwrap();
+        assert!(system.contains("at most 3000 characters (aim for about 2700"));
+        // A retry of some lines does not ask again.
+        assert!(asked.select(&[0]).summarize.is_none());
     }
 
     #[test]

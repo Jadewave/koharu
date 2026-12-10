@@ -408,6 +408,7 @@
       "title": "Pipeline"
     },
     "providers": {
+      "addEndpoint": "Add endpoint",
       "clearCredential": "Clear {{provider}} credential",
       "configured": "Configured",
       "connections": "Connections",
@@ -415,7 +416,11 @@
       "credential": "Credential",
       "credentialLabel": "{{provider}} credential",
       "description": "Connect translation and language-model providers.",
+      "endpointName": "Name",
+      "endpoints": "More endpoints",
+      "endpointsDescription": "Add other OpenAI-compatible servers (each with its own address and API key). Their models appear in the model lists under the name you give.",
       "notConfigured": "Not configured",
+      "removeEndpoint": "Remove endpoint {{name}}",
       "title": "Providers"
     },
     "shortcuts": {
@@ -450,9 +455,13 @@
       "contextSummaryChars": "Context summary length",
       "contextSummaryCharsDescription": "When pages are sent as images, the model writes a summary of everything translated so far after each request, and the next request is sent with it. This is the longest it may be, in characters. It costs one extra request each time. 0 turns it off.",
       "description": "Choose any configured provider model, then apply one shared set of translation and generation options.",
+      "imageMaxSide": "Page image size (px)",
+      "imageMaxSideDescription": "The longest side the page images are shrunk to before they are sent to the translation model. Larger keeps small lettering sharp and makes every request bigger.",
       "instructionsDescription": "Names, tone, terminology, or formatting guidance.",
       "instructionsLabel": "Translation instructions",
       "instructionsPlaceholder": "Optional project-wide guidance",
+      "localImageTokens": "Local image detail (tokens)",
+      "localImageTokensDescription": "The most tokens one page image may take for a local model: this is how sharp the model sees a page. Higher costs memory and time on every page of a request, so use fewer pages per request. Local models only.",
       "maxSegments": "Max lines per request",
       "maxSegmentsDescription": "No more pages are added to a request once its OCR lines would pass this number. A single page is always translated whole.",
       "model": "Model",
