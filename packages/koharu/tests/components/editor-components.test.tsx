@@ -1488,6 +1488,7 @@ describe('greenfield editor', () => {
           name: 'DeepL',
           config: { provider: 'deepl' as const, settings: { base_url: null } },
           credential: { configured: true, value: null, clear: false },
+          endpoint_credentials: [],
         },
       ],
     }
