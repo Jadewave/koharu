@@ -56,10 +56,10 @@ impl Translator {
         if reviewed.is_empty() {
             return translated;
         }
-        match self
+        let answer = self
             .ask_for_address_fixes(review, request, pictures, &reviewed, &translated)
-            .await
-        {
+            .await;
+        match answer {
             Ok(fixes) => {
                 let mut changed = 0;
                 for (id, text) in fixes {

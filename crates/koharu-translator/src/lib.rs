@@ -380,12 +380,14 @@ impl Translator {
         if selection.provider != Provider::Local {
             return true;
         }
+        // A model loaded with another image detail is loaded again at its next use.
+        let image_tokens = self.image_tokens.load(std::sync::atomic::Ordering::Relaxed);
         self.local
             .try_lock()
             .map(|loaded| {
                 loaded
                     .as_ref()
-                    .is_some_and(|loaded| loaded.matches(selection))
+                    .is_some_and(|loaded| loaded.matches(selection, image_tokens))
             })
             .unwrap_or(true)
     }
