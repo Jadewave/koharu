@@ -399,7 +399,11 @@ mod tests {
             ]
         }))
         .unwrap();
-        assert!(response.models[0].thinking);
-        assert!(!response.models[1].thinking);
+        let thinking: Vec<bool> = response
+            .models
+            .into_iter()
+            .map(|model| serde_json::from_value::<ListedModel>(model).unwrap().thinking)
+            .collect();
+        assert_eq!(thinking, [true, false]);
     }
 }

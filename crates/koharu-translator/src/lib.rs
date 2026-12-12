@@ -78,12 +78,12 @@ const GLOSSARY_CHARACTER_MAX_ENTRIES: usize = 16;
 /// Address pairs that were given (not guessed) go to every page. At most this many.
 const GLOSSARY_ADDRESS_MAX_ENTRIES: usize = 24;
 /// Asked of the model when a translation opened with a subject its source line does not have.
-const NO_SUBJECT_NOTE: &str = "Strict retry: each of these lines was translated before with a wrong subject: either one (a pronoun or a name) that the source line does not contain, or 'con' / 'cháu' for a speaker who is not shown to be a child or a younger relative of the listener. Translate them again and start no line with a pronoun or a name unless the source line itself contains that subject or form of address. When the source states the speaker (I, 私, 我, 나), use a neutral 'tôi' (or the pronoun that fits the speaker's age and relationship), never 'con' or 'cháu' unless the line shows a family tie. Keep the speaker and the pronoun pair of every line as decided before.";
+const NO_SUBJECT_NOTE: &str = "Retry: each `draft` has a wrong subject: a pronoun or name the source line does not contain, or 'con' / 'cháu' for a speaker not shown to be a child or younger relative of the listener. Fix that and keep the rest, the other words of address included. A speaker the source states (I, 私, 我, 나) is 'tôi' or the word that fits their age and relationship.";
 /// Asked of the model when a translation kept Han, kana or hangul that its language does not use,
 /// or glued several words together.
 fn foreign_script_note(language: Language) -> String {
     format!(
-        "Strict retry: each of these lines was translated before with Japanese, Chinese or Korean characters (kana, kanji, hangul) left in it, and {language} does not use them. Translate the lines again entirely in {language}: write every name and every honorific in Latin letters (Yuu-kun, Rio-chan, Sasaki-san), turn every other word into {language}, and keep no character of those scripts. Write every word on its own, with a space between words, and join no word of another language to it. Keep the speaker, the pronoun pair and the tone of every line as decided before."
+        "Retry: each `draft` kept Japanese, Chinese or Korean characters or glued words together. Write it entirely in {language}: names and honorifics in Latin letters (Yuu-kun, Sasaki-san), a space between words. Keep the words of address and the tone."
     )
 }
 /// Source text of this many previous pages also counts when picking a page's entries, so
@@ -585,7 +585,7 @@ impl Translator {
             sources = ?preview(&request.segments, &flagged),
             "translations open with a subject the source does not have; translating them again"
         );
-        let mut retry = request.select(&flagged);
+        let mut retry = request.fix(&flagged, &translated);
         retry.instructions = Some(match retry.instructions.take() {
             Some(instructions) if !instructions.trim().is_empty() => {
                 format!("{instructions}\n\n{NO_SUBJECT_NOTE}")
@@ -654,7 +654,7 @@ impl Translator {
             "translations keep a foreign script or glue words together; translating them again"
         );
         let note = foreign_script_note(request.target_language);
-        let mut retry = request.select(&flagged);
+        let mut retry = request.fix(&flagged, &translated);
         retry.instructions = Some(match retry.instructions.take() {
             Some(instructions) if !instructions.trim().is_empty() => {
                 format!("{instructions}\n\n{note}")
@@ -1022,7 +1022,7 @@ impl Translator {
             sources = ?preview(&request.segments, &redo),
             "reasoning pass produced looping segments; translating them again without reasoning"
         );
-        let mut retry = request.select(&redo);
+        let mut retry = request.retry(&redo);
         let mut failed: Vec<usize> = Vec::new();
         let without_reasoning = GenerationConfig {
             reasoning: Some(false),

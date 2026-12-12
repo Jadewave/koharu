@@ -206,6 +206,28 @@ impl TranslationRequest {
         subset
     }
 
+    /// The request that translates the lines at `indices` again. It is text only: the lines are
+    /// numbered again from 0, which the numbers drawn on the pictures would no longer match.
+    /// The notes of the analysis are numbered again to match.
+    pub(crate) fn retry(&self, indices: &[usize]) -> Self {
+        let mut retry = self.select(indices);
+        retry.drop_images();
+        retry.segment_pages.clear();
+        retry.instructions = retry
+            .instructions
+            .map(|instructions| renumber_notes(&instructions, indices));
+        retry
+    }
+
+    /// A `retry` of lines that only need a fix: the model reads the translation it is to
+    /// correct as a draft, so it keeps the words of address, and needs no story of the work.
+    pub(crate) fn fix(&self, indices: &[usize], translated: &[String]) -> Self {
+        let mut fix = self.retry(indices);
+        fix.drafts = indices.iter().map(|&index| translated[index].clone()).collect();
+        fix.story = None;
+        fix
+    }
+
     /// Drops every image: retries are text only because encoding images on a CPU is slow.
     pub(crate) fn drop_images(&mut self) {
         self.image = None;
@@ -233,6 +255,36 @@ impl TranslationRequest {
         self.drop_images();
         self.segment_pages.clear();
     }
+}
+
+/// The notes of the analysis (see `PageAnalysis::instructions`) hold one `- {id} ...` entry
+/// per segment. Keeps the entries of the segments at `indices` and gives each its new number.
+fn renumber_notes(instructions: &str, indices: &[usize]) -> String {
+    let mut in_notes = false;
+    let mut in_segments = false;
+    let mut kept = Vec::new();
+    for line in instructions.split('\n') {
+        if line.starts_with("Notes on this page") {
+            in_notes = true;
+        } else if line.is_empty() {
+            in_notes = false;
+            in_segments = false;
+        } else if in_notes && line == "Segments:" {
+            in_segments = true;
+        } else if in_segments
+            && let Some((id, rest)) = line
+                .strip_prefix("- ")
+                .and_then(|entry| entry.split_once(' '))
+            && let Ok(id) = id.parse::<usize>()
+        {
+            if let Some(position) = indices.iter().position(|&index| index == id) {
+                kept.push(format!("- {position} {rest}"));
+            }
+            continue;
+        }
+        kept.push(line.to_owned());
+    }
+    kept.join("\n")
 }
 
 /// The image scaled down so that its longest side is at most `maximum` pixels.
@@ -335,6 +387,31 @@ impl TranslationContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retry_is_text_only_and_its_notes_follow_the_new_numbers() {
+        let blank = Arc::new(DynamicImage::new_rgb8(1, 1));
+        let request = TranslationRequest::new(["a", "b", "c"], Language::Vietnamese)
+            .with_image(blank)
+            .with_story("story")
+            .with_instructions(
+                "- 1 is my own rule\n\nNotes on this page from a vision model.\nPeople on this page:\n- 2 men\nSegments:\n- 0 speech: x\n- 2 speech: y\n\nGlossary:\n- name: A = B",
+            );
+        let translated = ["A", "B", "C"].map(str::to_owned);
+
+        let fix = request.fix(&[2], &translated);
+
+        assert_eq!(fix.segments, ["c"]);
+        assert_eq!(fix.drafts, ["C"]);
+        assert!(fix.image.is_none() && fix.story.is_none());
+        assert_eq!(
+            fix.instructions.as_deref(),
+            Some(
+                "- 1 is my own rule\n\nNotes on this page from a vision model.\nPeople on this page:\n- 2 men\nSegments:\n- 0 speech: y\n\nGlossary:\n- name: A = B"
+            )
+        );
+        assert!(request.retry(&[0]).story.is_some());
+    }
 
     #[test]
     fn the_analysis_picture_is_lossless_webp() {
