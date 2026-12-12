@@ -5,6 +5,7 @@ use indoc::indoc;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 
+use crate::address_guide;
 use crate::{GlossaryEntry, Language, TranslationContext, TranslationRequest};
 
 pub(crate) fn prompts(request: &TranslationRequest) -> anyhow::Result<(String, String)> {
@@ -624,6 +625,14 @@ fn translation_rules(request: &TranslationRequest) -> String {
     .trim_end()
     .to_owned();
 
+    if let Some(guide) = address_guide::guide(request.target_language) {
+        let _ = write!(
+            prompt,
+            "\n\n{target} address and register:\n- Choose pronouns, honorifics and speech level from who speaks to whom, their age, rank and closeness, keeping the politeness the source shows. Keep each direction (A to B) the same until the relationship or mood clearly changes. Never guess a sex nothing shows.\n- {guide}",
+            target = request.target_language,
+        );
+    }
+
     if request.target_language == Language::Vietnamese {
         prompt.push_str("\n\n");
         prompt.push_str(indoc! {"
@@ -642,13 +651,21 @@ fn translation_rules(request: &TranslationRequest) -> String {
         "}.trim_end());
     }
 
-    if request.target_language == Language::Vietnamese && request.has_notes() {
+    if let Some(cues) = address_guide::source_cues(
+        request.target_language,
+        request.source_language,
+        &request.segments,
+    ) {
+        let _ = write!(prompt, "\n- Source cues, {cues}");
+    }
+
+    if request.has_notes() {
         prompt.push_str("\n\n");
         prompt.push_str(indoc! {"
             Notes of the analysis:
             - The additional instructions hold notes by a vision model that saw the pages ('Notes on this page'). For a segment with a note, use exactly its speaker, listener and words ('calls self', 'calls the listener'): they win over your own reading, the rules above and a glossary pair. Decide yourself only for segments without a note.
             - The notes describe people by sex, age and look, not by name: match each description to a person (the glossary character entries link names to looks).
-            - (speaker inferred) and (listener inferred) words still apply. For (speaker unknown) or (listener unknown), use the words given, name no sex, and drop the pronoun where Vietnamese allows.
+            - (speaker inferred) and (listener inferred) words still apply. For (speaker unknown) or (listener unknown), use the words given, name no sex, and drop the pronoun where the language allows.
             - 'refers to' says who a third-person pronoun or dropped subject stands for. A line 'to a group' uses the plural given. A thought is plain and short.
             - Tone and source cues set the register of the whole sentence. A word that differs from the usual one applies to that line only.
         "}.trim_end());
@@ -918,6 +935,18 @@ mod tests {
     fn empty_custom_instructions_are_ignored() {
         let request = TranslationRequest::new(["hello"], Language::English).with_instructions("  ");
         assert!(!translation_system_prompt(&request).contains("Additional instructions"));
+    }
+
+    #[test]
+    fn a_request_carries_the_address_guide_of_its_own_language_only() {
+        let system = |language| translation_system_prompt(&TranslationRequest::new(["a"], language));
+        let korean = system(Language::Korean);
+        assert!(korean.contains("Korean address and register") && korean.contains("해요체"));
+        assert!(!korean.contains("Vietnamese") && !korean.contains("タメ口"));
+        assert!(system(Language::French).contains("Vous to strangers"));
+        let vietnamese = system(Language::Vietnamese);
+        assert!(vietnamese.contains("Vietnamese address and subject consistency"));
+        assert!(!vietnamese.contains("address and register:"));
     }
 
     #[test]
@@ -1237,7 +1266,7 @@ mod tests {
         // Another target language has no pronoun pairs to follow.
         let english = TranslationRequest::new(["a", "b"], Language::English)
             .with_pairs(vec![pair("Sasaki", "I"), None]);
-        assert!(!translation_rules(&english).contains("Notes of the analysis"));
+        assert!(translation_rules(&english).contains("Notes of the analysis"));
     }
 
     #[test]

@@ -329,7 +329,11 @@ impl Language {
     pub const fn uses_cjk(self) -> bool {
         matches!(
             self,
-            Self::ChineseSimplified | Self::ChineseTraditional | Self::Japanese | Self::Korean
+            Self::ChineseSimplified
+                | Self::ChineseTraditional
+                | Self::Cantonese
+                | Self::Japanese
+                | Self::Korean
         )
     }
 }

@@ -17,7 +17,7 @@ use crate::{
     GenerationConfig, Language, ModelSelection, Translator,
     analysis::json_object,
     backend::{TranslationRequest, encode_image_lossless, shrink_to},
-    loop_guard, prompt, remote, script_guard,
+    address_guide, loop_guard, remote, script_guard,
 };
 
 /// The longest side of a page picture sent for the review, in pixels.
@@ -47,9 +47,6 @@ impl Translator {
         let Some(review) = request.review.as_ref() else {
             return translated;
         };
-        if !prompt::decides_address(request.target_language) {
-            return translated;
-        }
         let reviewed: Vec<usize> = (0..translated.len().min(request.segments.len()))
             .filter(|&index| loop_guard::needs_translation(&request.segments[index]))
             .collect();
@@ -72,7 +69,7 @@ impl Translator {
                     // glued words, looped or grew far beyond the old one is not a fix.
                     if text.is_empty()
                         || text == *old
-                        || script_guard::leaks_foreign_script(&request.segments[id], &text)
+                        || script_guard::leaks_foreign_script(&request.segments[id], &text, request.target_language)
                         || script_guard::has_glued_words(&text)
                         || loop_guard::is_looping(&request.segments[id], &text)
                         || text.chars().count() > old.chars().count() * 2 + 20
@@ -162,7 +159,7 @@ impl Translator {
         if !request.context.is_empty() {
             input["earlier_lines"] = json!(request.context);
         }
-        let chat = remote::Chat {
+        let mut chat = remote::Chat {
             system: system_prompt(request.target_language, !images.is_empty()),
             user: serde_json::to_string(&input).context("failed to serialize the review input")?,
             images,
@@ -187,6 +184,14 @@ impl Translator {
                 "additionalProperties": false
             }),
         };
+        if let Some(cues) = address_guide::source_cues(
+            request.target_language,
+            request.source_language,
+            &request.segments,
+        ) {
+            chat.system.push_str("\n\nSource cues, ");
+            chat.system.push_str(cues);
+        }
         let answer = self
             .chat_json(&providers, &review.model, &generation, chat)
             .await?;
@@ -208,6 +213,9 @@ impl Translator {
 }
 
 fn system_prompt(language: Language, with_pictures: bool) -> String {
+    let guide = address_guide::guide(language)
+        .map(|guide| format!("\n\n{language} address: {guide}"))
+        .unwrap_or_default();
     let pictures = if with_pictures {
         " The pictures of the pages are attached in page order; the red outlines carry the ids of the \
 lines. Use them to see who speaks and who listens."
@@ -231,7 +239,7 @@ wording, the names, the punctuation and the length of the line. Never invent a s
 listener that the notes and the pictures do not show: when nothing shows who is meant, leave the \
 line as it is. Return only the lines that need a change, each with its `id` and the whole \
 corrected translation as `text`. Return an empty list when every line is right.\n\n\
-Answer with the JSON object only."
+Answer with the JSON object only.{guide}"
     )
 }
 

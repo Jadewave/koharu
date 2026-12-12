@@ -1,6 +1,7 @@
 //! Translation through local and hosted providers.
 
 mod address;
+mod address_guide;
 mod analysis;
 mod backend;
 mod error;
@@ -83,7 +84,7 @@ const NO_SUBJECT_NOTE: &str = "Retry: each `draft` has a wrong subject: a pronou
 /// or glued several words together.
 fn foreign_script_note(language: Language) -> String {
     format!(
-        "Retry: each `draft` kept Japanese, Chinese or Korean characters or glued words together. Write it entirely in {language}: names and honorifics in Latin letters (Yuu-kun, Sasaki-san), a space between words. Keep the words of address and the tone."
+        "Retry: each `draft` kept characters of another language or glued words together. Write it entirely in {language} and its own script, names and honorifics included, with the normal spacing between words. Keep the words of address and the tone."
     )
 }
 /// Source text of this many previous pages also counts when picking a page's entries, so
@@ -527,12 +528,9 @@ impl Translator {
         } else {
             translated
         };
-        let translated = if request.target_language.uses_cjk() {
-            translated
-        } else {
-            self.without_foreign_script(selection, generation, &request, translated)
-                .await
-        };
+        let translated = self
+            .without_foreign_script(selection, generation, &request, translated)
+            .await;
         let translated = self
             .reviewed_address(&request, &review_pictures, translated)
             .await;
@@ -639,7 +637,11 @@ impl Translator {
     ) -> Vec<String> {
         let leaks = |index: usize, translated: &[String]| {
             loop_guard::needs_translation(&request.segments[index])
-                && (script_guard::leaks_foreign_script(&request.segments[index], &translated[index])
+                && (script_guard::leaks_foreign_script(
+                    &request.segments[index],
+                    &translated[index],
+                    request.target_language,
+                )
                     || script_guard::has_glued_words(&translated[index]))
         };
         let flagged: Vec<usize> = (0..translated.len())
@@ -664,7 +666,11 @@ impl Translator {
         match self.translate_segments(selection, generation, &retry).await {
             Ok(retried) if retried.len() == flagged.len() => {
                 for (&index, text) in flagged.iter().zip(retried) {
-                    translated[index] = script_guard::latinize_honorifics(&text);
+                    translated[index] = if request.target_language.uses_cjk() {
+                        text
+                    } else {
+                        script_guard::latinize_honorifics(&text)
+                    };
                 }
                 let still: Vec<usize> = flagged
                     .iter()
@@ -1022,7 +1028,7 @@ impl Translator {
             sources = ?preview(&request.segments, &redo),
             "reasoning pass produced looping segments; translating them again without reasoning"
         );
-        let mut retry = request.retry(&redo);
+        let retry = request.retry(&redo);
         let mut failed: Vec<usize> = Vec::new();
         let without_reasoning = GenerationConfig {
             reasoning: Some(false),
