@@ -5,6 +5,7 @@ use indoc::indoc;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 
+use crate::address_guide;
 use crate::{GlossaryEntry, Language, TranslationContext, TranslationRequest};
 
 pub(crate) fn prompts(request: &TranslationRequest) -> anyhow::Result<(String, String)> {
@@ -35,78 +36,6 @@ pub(crate) fn prompts(request: &TranslationRequest) -> anyhow::Result<(String, S
     };
     let user = serde_json::to_string(&input).context("failed to serialize translation input")?;
     Ok((translation_system_prompt(request), user))
-}
-
-/// The speaker of every segment a response holds, as the model wrote it. Also reads what a
-/// truncated response got as far as writing.
-pub(crate) fn speakers(text: &str) -> Vec<String> {
-    if let Ok(output) = serde_json::from_str::<TranslationOutput>(text) {
-        return output
-            .translations
-            .into_iter()
-            .filter_map(|segment| segment.speaker)
-            .collect();
-    }
-    let mut speakers = Vec::new();
-    let array = text
-        .find("\"translations\"")
-        .and_then(|key| text[key..].find('[').map(|offset| key + offset + 1));
-    if let Some(start) = array {
-        let mut rest = &text[start..];
-        loop {
-            rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
-            if !rest.starts_with('{') {
-                break;
-            }
-            let mut stream =
-                serde_json::Deserializer::from_str(rest).into_iter::<TranslationOutputSegment>();
-            let Some(Ok(segment)) = stream.next() else {
-                break;
-            };
-            let consumed = stream.byte_offset();
-            speakers.extend(segment.speaker);
-            rest = &rest[consumed..];
-        }
-    }
-    speakers
-}
-
-/// The `(id, speaker)` of every segment a response holds that wrote a speaker. Also reads what a
-/// truncated response got as far as writing.
-pub(crate) fn speaker_entries(text: &str) -> Vec<(usize, String)> {
-    if let Ok(output) = serde_json::from_str::<TranslationOutput>(text) {
-        return output
-            .translations
-            .into_iter()
-            .filter_map(|segment| {
-                let id = segment.id;
-                segment.speaker.map(|speaker| (id, speaker))
-            })
-            .collect();
-    }
-    let mut entries = Vec::new();
-    let array = text
-        .find("\"translations\"")
-        .and_then(|key| text[key..].find('[').map(|offset| key + offset + 1));
-    if let Some(start) = array {
-        let mut rest = &text[start..];
-        loop {
-            rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
-            if !rest.starts_with('{') {
-                break;
-            }
-            let mut stream =
-                serde_json::Deserializer::from_str(rest).into_iter::<TranslationOutputSegment>();
-            let Some(Ok(segment)) = stream.next() else {
-                break;
-            };
-            let consumed = stream.byte_offset();
-            let id = segment.id;
-            entries.extend(segment.speaker.map(|speaker| (id, speaker)));
-            rest = &rest[consumed..];
-        }
-    }
-    entries
 }
 
 /// Vietnamese words that open a line with a subject: pronouns and the words that stand for one.
@@ -580,18 +509,12 @@ pub(crate) fn snippet(text: &str) -> String {
 }
 
 pub(crate) fn output_schema(expected: usize) -> Value {
-    output_schema_with(expected, false)
+    output_schema_with_summary(expected, false)
 }
 
-/// The schema for the translations of `request`: with a `speaker` string before `text` when
-/// the request asks the model to decide who speaks to whom first.
-pub(crate) fn request_schema(request: &TranslationRequest) -> Value {
-    output_schema_with(request.segments.len(), request.wants_speaker())
-}
-
-fn output_schema_with(expected: usize, speaker: bool) -> Value {
-    // Built in this order on purpose: the model writes the properties in the order they are
-    // listed, so the speaker is decided before the text.
+/// The schema of the translations; with `summary`, the object also holds a `summary` string
+/// after them, so that the model writes it knowing what it has just translated.
+pub(crate) fn output_schema_with_summary(expected: usize, summary: bool) -> Value {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "id".to_owned(),
@@ -603,16 +526,6 @@ fn output_schema_with(expected: usize, speaker: bool) -> Value {
         }),
     );
     let mut required = vec![json!("id")];
-    if speaker {
-        properties.insert(
-            "speaker".to_owned(),
-            json!({
-                "type": "string",
-                "description": "Who speaks to whom and the pronoun pair, e.g. 'A>B: em - anh'; for a thought 'A>thought: mình' (the character and the first-person word); or 'narration'."
-            }),
-        );
-        required.push(json!("speaker"));
-    }
     properties.insert(
         "text".to_owned(),
         json!({
@@ -621,24 +534,72 @@ fn output_schema_with(expected: usize, speaker: bool) -> Value {
         }),
     );
     required.push(json!("text"));
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "translations".to_owned(),
+        json!({
+            "type": "array",
+            "minItems": expected,
+            "maxItems": expected,
+            "items": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false
+            }
+        }),
+    );
+    let mut root_required = vec![json!("translations")];
+    if summary {
+        root.insert(
+            "summary".to_owned(),
+            json!({
+                "type": "string",
+                "description": "The summary of the whole work so far, updated with these pages."
+            }),
+        );
+        root_required.push(json!("summary"));
+    }
     json!({
         "type": "object",
-        "properties": {
-            "translations": {
-                "type": "array",
-                "minItems": expected,
-                "maxItems": expected,
-                "items": {
-                    "type": "object",
-                    "properties": properties,
-                    "required": required,
-                    "additionalProperties": false
-                }
-            }
-        },
-        "required": ["translations"],
+        "properties": root,
+        "required": root_required,
         "additionalProperties": false
     })
+}
+
+/// The `summary` a response holds, even when the response was cut off inside it. The summary
+/// comes after the translations, so a cut response may have none.
+pub(crate) fn parse_summary(text: &str) -> Option<String> {
+    let at = text.rfind("\"summary\"")?;
+    let rest = text[at + "\"summary\"".len()..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    let mut summary = String::new();
+    let mut chars = rest.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '"' => break,
+            '\\' => match chars.next()? {
+                'n' | 't' | 'r' => summary.push(' '),
+                'u' => {
+                    let code: String = chars.by_ref().take(4).collect();
+                    summary.push(
+                        u32::from_str_radix(&code, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .unwrap_or(' '),
+                    );
+                }
+                other => summary.push(other),
+            },
+            other => summary.push(other),
+        }
+    }
+    let summary = summary.trim();
+    (!summary.is_empty()).then(|| summary.to_owned())
 }
 
 /// The instructions that stay the same from page to page of a run. They come first in the
@@ -650,26 +611,13 @@ fn translation_rules(request: &TranslationRequest) -> String {
         .unwrap_or_else(|| "the detected source language".to_owned());
     let mut prompt = format!(
         indoc! {"
-            You are a professional manga translator.
-
-            Translation requirements:
-            - Translate every input segment from {source} into natural {target}, the way a native speaker would say it in that situation: keep meaning, character voice, emotion (anger, shyness, sarcasm, teasing), emphasis, and sound effects; never invent or drop content, and never translate word for word.
-            - A page may mix languages, and the source language named here is only the default: translate each segment from the language it is actually written in, and never force a segment into the language of its neighbours.
-            - Localize idioms, slang, wordplay, and sound effects with an equivalent {target} expression, never literally, and keep the wording short enough for speech bubbles.
-            - Read the segments in order as one scene and use the surrounding segments and any supplied context for continuity; never merge or split segments. A sentence split over consecutive segments (one line in two bubbles) must read as one natural sentence; the subject appears only in the segment where the source states it.
-            - Write every `text` only in {target}: no source text, notes, explanations, or alternatives. Translate names, terms, and sound effects with natural {target} conventions and never repeat original-language text.
-
-            Speakers and consistency:
-            - For every segment work out who speaks to whom, and whether it is dialogue, narration, a monologue, or a thought; give it a fitting voice (spoken for dialogue, plainer and inward for monologue and thoughts). Speakers do not necessarily alternate.
-            - The same character keeps the same name, pronouns, and manner of speaking (polite, rough, childish, archaic, ...) while the situation stays the same; change them only when the relationship or mood clearly changes.
-            - A thought or monologue belongs to a character too: it keeps the first-person word that the character uses aloud (or the plain 'mình' for an inner voice), never a different one, and the voice stays inward and plain. Do not give every inner voice the same 'tôi'.
-            - Render names, places, skills, and terms the same way every time, following the glossary and context.
-            - Never decide that characters are lovers, relatives, or of a given age or rank from a name, a guess, or the text alone; take it only from what the lines or the image clearly show, and otherwise keep the wording neutral.
-
-            Output requirements:
-            - Each input segment has a numeric `id`.
-            - Return only a JSON object whose `translations` array contains one object with `id` and translated `text` for every input segment.
-            - Copy every input ID exactly once; order does not matter. Never merge, split, omit, duplicate, or add segments.
+            You are a professional manga translator. Translate every segment from {source} into natural {target}.
+            - Say what a native speaker would say in that situation: keep all of the meaning, voice, emotion, emphasis, profanity and explicit content; add nothing, drop nothing, soften nothing, never translate word for word. Keep it short enough for the balloon.
+            - Each segment is in the language it is actually written in; the source named above is only the default. Localize idioms, wordplay and sound effects.
+            - Read the segments in order as one scene. A sentence split over two segments reads as one sentence, and its subject appears only where the source states it.
+            - For each segment work out who speaks to whom and whether it is speech, narration or thought. A character keeps one name, pronouns and manner of speaking unless the relationship or mood clearly changes. A thought or monologue belongs to a character too: keep their own first-person word, in a plain inward voice.
+            - Render names, places, skills and terms the same way every time, following the glossary and context. Take relationships, age and rank only from what the lines or the pictures clearly show.
+            - Return only a JSON object whose `translations` array has one `id` and `text` per input segment. Copy every input ID exactly once; never merge or split segments. Each `text` is only {target}: no source text, notes or alternatives.
         "},
         source = source,
         target = request.target_language,
@@ -677,94 +625,83 @@ fn translation_rules(request: &TranslationRequest) -> String {
     .trim_end()
     .to_owned();
 
+    if let Some(guide) = address_guide::guide(request.target_language) {
+        let _ = write!(
+            prompt,
+            "\n\n{target} address and register:\n- Choose pronouns, honorifics and speech level from who speaks to whom, their age, rank and closeness, keeping the politeness the source shows. Keep each direction (A to B) the same until the relationship or mood clearly changes. Never guess a sex nothing shows.\n- {guide}",
+            target = request.target_language,
+        );
+    }
+
     if request.target_language == Language::Vietnamese {
         prompt.push_str("\n\n");
         prompt.push_str(indoc! {"
             Vietnamese address and subject consistency:
-            - NEVER add a subject, pronoun, or name that the source line does not contain, however much the Vietnamese sounds as if it needs one. Many languages (Japanese, Chinese, Korean) drop the subject, and Vietnamese can too, so translate only what is written: Japanese 行くよ and Korean 갈게 are 'Đi nhé' or 'Đi đây' (not 'Anh đi nhé'), and ごめんね is 'Xin lỗi nhé' (not 'Em xin lỗi nhé'). When a sentence is wrong without a subject, rephrase it without one instead of inventing one. A first-person word the source does state (I, 私, 我, 나) means the speaker, never the listener.
-            - For every segment decide who speaks and who listens from the bubble tail in the image, the story, and the speaker's way of talking. The first-person word names the speaker and the second-person word the listener, each matching that person's gender. Never carry over the pronoun of the source language, and never fall back on one pair for everybody ('tôi - cậu' and 'anh - em' included).
-            - A glossary address entry 'Speaker -> Listener = pair' was given for those two people in that direction only: use it there, and never reverse it for the other direction. Otherwise reuse the words that the context entries and the earlier lines already show for that person speaking to that listener, and decide a new pair only from the evidence below. Within a sentence refer to the speaker in one way only, and change a pair only when the relationship or mood clearly changes.
-            - Evidence, strongest first. (1) Formality of the speech: polite speech between adults, strangers, colleagues, and customers and workers takes a formal pair ('tôi - cô', 'tôi - anh', 'tôi - chị', or 'em - anh', 'em - chị' for a clearly younger speaker); plain familiar speech between friends, family, and equals takes a close pair ('anh - em', 'chị - em', 'tớ - cậu', 'tao - mày'). A polite speaker keeps polite endings (ạ, vâng, xin, làm ơn) and never turns requests into 'đi', 'nhé', 'đấy'; teasing said politely stays polite. (2) Age and rank, only when the lines or the image clearly show them: a younger person calls an older man 'anh' ('chú', 'bác' when much older) and an older woman 'chị' ('cô', 'dì' when much older), an older person calls a clearly younger one 'em' or 'cháu', and people of the same age use 'cậu', 'bạn', 'tớ', 'mình'. Do not use 'anh - em' between adults who speak politely or are not close. An older speaker calls himself 'tôi' (or 'bác', 'chú', 'ông', 'lão' by age and manner) when talking to a younger stranger or a worker, and never 'con', 'cháu' or 'em': those are for a clearly younger speaker, or a child to a parent or an elder of the family, and only when the lines or the image show that tie. (3) The words of the source: its own pronouns, titles, and honorifics tell the relationship and the register.
-            - Cues in the source language, for lines written in it. Gender and rank come first from how a person speaks, and only then from the drawing: hair, glasses, build and clothes never decide a gender that the speech shows. Japanese: です/ます polite versus だ/よ plain; 俺 rough male, 僕 gentler male, 私 neutral or polite (a woman or a man), あたし casual female; お前 and 貴様 rude ('mày'); さん and 様 formal, ちゃん and くん familiar (くん for a man means an equal or a younger one, so the speaker does not call him 'anh'). Sentence endings and exclamations: おい, ぞ, ぜ, だぜ, だろ, な (as a command), commands in ～ろ/～しろ/～やがる, and 俺 are rough male speech (a plain, blunt Vietnamese, never 'nào', 'nhé', 'ạ' or a soft 'đi nào'); わ, のよ, かしら, だわ, ～てね and ～なさい are feminine or soft speech; ね and よ alone are neutral. A line with 俺 is a man or a boy, even when the face is androgynous. Korean: 합쇼체 and 해요체 polite versus 반말 plain; 오빠, 형, 누나, 언니 are what a younger person calls an older one, so they show age and sex. Chinese: 您 formal versus 你 plain; 我 is a plain 'tôi' (or the speaker's own word by age and rank), never 'con' or 'em' unless the speaker is clearly a child or a junior; 咱, 俺 and 老子 are rough; 好的/好的呢 said to a senior is a polite acceptance ('vâng ạ', 'dạ'), 喂 is 'Này' or 'Ê'; titles such as 老师, 先生, 哥, 姐 show rank and age.
-            - When neither formality nor age is known, use the name, 'bạn', or no pronoun; do not guess.
-            - 'chúng ta' includes the listener; 'chúng tôi', 'bọn anh', 'bọn em' leave the listener out (we said to an outsider). Giving verbs keep their direction: the other does it for the speaker's side, the speaker does it for the other, or the speaker receives it.
+            - NEVER add a subject, pronoun or name the source line does not contain (行くよ, 갈게 = 'Đi đây', not 'Anh đi đây'; ごめんね = 'Xin lỗi nhé'). If a sentence needs one, rephrase it. A stated first person (I, 私, 我, 나) is the speaker, never the listener.
+            - Decide speaker and listener from the balloon tail, the story and the way of talking; match each person's gender. Never fall back on one pair for everybody ('tôi - cậu', 'anh - em' included).
+            - A glossary 'Speaker -> Listener = pair' applies in that direction only. Otherwise keep the words the context and earlier lines already use for that speaker and listener.
+            - A new pair comes from, in this order: (1) politeness: polite adults, strangers, colleagues and customers use 'tôi - cô/anh/chị' or 'em - anh/chị' with ạ, vâng, xin; family, friends and equals speaking plainly use 'anh - em', 'chị - em', 'tớ - cậu', 'tao - mày'. (2) age and rank clearly shown: younger to older 'anh/chị' ('chú/bác/cô/dì' if much older), older to clearly younger 'em/cháu', same age 'cậu/bạn/tớ/mình'. An older speaker calls himself 'tôi' (or 'bác', 'chú', 'ông', 'lão') to a younger stranger or worker; 'con', 'cháu', 'em' are only for a speaker shown to be younger or family. (3) the source's pronouns, titles and honorifics. If nothing tells, use the name, 'bạn' or no pronoun.
+            - Source cues. Speech shows gender and rank before looks do; hair, glasses, build and clothes never decide a gender that the speech shows. Japanese: です/ます polite, だ/よ plain; 俺 rough male, 僕 gentle male, 私 neutral, あたし casual female; お前/貴様 'mày'; さん/様 formal, ちゃん/くん familiar (a くん is not called 'anh'); おい, ぞ, ぜ, ～ろ/～しろ are blunt male speech (no 'nhé', 'nào', 'ạ'); わ, のよ, かしら, ～なさい soft or feminine. Korean: 합쇼체/해요체 polite, 반말 plain; 오빠/형/누나/언니 show age and sex. Chinese: 您 formal, 你 plain; 我 is a plain 'tôi'; 咱, 俺, 老子 rough; 老师, 先生, 哥, 姐 show rank and age.
+            - Match the register to the setting that is clearly shown: modern everyday speech; historical East Asian or cultivation Sino-Vietnamese (ta - ngươi, tại hạ, thiếp - chàng, sư phụ, tiền bối, bệ hạ); Western fantasy ta - ngươi, tôi - ngài, điện hạ, tiểu thư, without huynh, muội, tại hạ.
+            - 'chúng ta' includes the listener; 'chúng tôi', 'bọn anh', 'bọn em' do not.
 
             Vietnamese fidelity and naturalness:
-            - First get the exact meaning right; never guess a different meaning. Check polite forms, homographs, and the sense in context (要る 'need' versus 居る 'be'; だめ! as an exclamation is 'Không được!', never 'hỏng rồi'; a verb that reports what another person feels (Japanese ～がる) is never the speaker's own feeling and never gets an object the source does not name; さみしがってる is 'đang buồn, đang cô đơn', never 'đang mong chờ').
-            - Then say it as a Vietnamese speaker would: short spoken sentences, fitting sentence-final particles (nhé, nhỉ, mà, đấy, thôi, ạ) for tone and politeness, no calques.
-            - Translate compound words by their real meaning, keep every phrase of the source, and use short standard labels (Tên thật, Tuổi, Nghề nghiệp) on profile pages.
-            - Sound effects become a short Vietnamese onomatopoeia or stay as they are; never romanize them. Keep each line about as long as the source allows, so it fits the bubble.
+            - Get the exact meaning first: check homographs and context (要る 'need', 居る 'be'; だめ! = 'Không được!'), keep who gives and who receives, and remember that ～がる reports another person's feeling.
+            - Then use short spoken Vietnamese, with particles (nhé, nhỉ, mà, đấy, thôi, ạ) that fit the tone and politeness, and no calques. Sound effects become a short Vietnamese onomatopoeia or stay as they are, never romanized.
         "}.trim_end());
     }
 
-    if request.target_language == Language::Vietnamese && request.has_notes() {
+    if let Some(cues) = address_guide::source_cues(
+        request.target_language,
+        request.source_language,
+        &request.segments,
+    ) {
+        let _ = write!(prompt, "\n- Source cues, {cues}");
+    }
+
+    if request.has_notes() {
         prompt.push_str("\n\n");
         prompt.push_str(indoc! {"
             Notes of the analysis:
-            - The additional instructions hold notes from a vision model that saw the pages (they start with 'Notes on this page'). They are authoritative for who speaks to whom and for the words of 'I' and 'you'. For every segment that has a note, use exactly its speaker, its listener and the words it gives ('calls self', 'calls the listener'): they win over your own reading of the story, over the evidence list above, and over a glossary address pair (a line whose note differs from the pair of its direction is an exception the note already holds).
-            - Decide a pair yourself, from the evidence above, only for a segment that has no note. A thought keeps the word its note gives, or 'mình'.
-            - The notes describe people by sex, age and look, not by name. Match each description to the person who speaks or listens, and decide the words from who that person is: their sex, their age, their rank and how close they are to the other. A name said inside a line is linked to a person through the character entries of the glossary (they hold the look). The same description is the same person in every segment of the page.
-            - A note marked (speaker inferred) or (listener inferred) was worked out from the context, not seen: still use its words. A note marked (speaker unknown) or (listener unknown) has no known person: take the words the note gives, add no word that names a sex, and let the sentence go without a pronoun when Vietnamese allows it.
-            - A note 'refers to' says who a third-person pronoun or a dropped subject of the segment (he, she, they, 他, 她) stands for: translate it as that person, called by the word the speaker uses for them. A note without it leaves the pronoun to you.
-            - A line 'to a group' is said to several people: use the plural the note gives ('các em', 'các bạn', 'mọi người', 'các vị', 'bọn mày', ...) and the speaker's word for themselves toward them, in the register of the tone. A 'themself (a thought)' line is an inner voice: plain and short, in the speaker's own manner.
-            - The tone and the source cues of a note set the register of the whole sentence, not only the pronouns: polite or formal tones take full polite forms (ạ, vâng, xin, làm ơn); rough, angry or contemptuous tones take blunt short words and no softening particles; tender, teasing or shy tones take soft particles (nhé, nhỉ, mà, đấy). A note that says it differs from their usual words is an exception for that line only: use its words there and go back to the usual ones in the next segment.
+            - The additional instructions hold notes by a vision model that saw the pages ('Notes on this page'). For a segment with a note, use exactly its speaker, listener and words ('calls self', 'calls the listener'): they win over your own reading, the rules above and a glossary pair. Decide yourself only for segments without a note.
+            - The notes describe people by sex, age and look, not by name: match each description to a person (the glossary character entries link names to looks).
+            - (speaker inferred) and (listener inferred) words still apply. For (speaker unknown) or (listener unknown), use the words given, name no sex, and drop the pronoun where the language allows.
+            - 'refers to' says who a third-person pronoun or dropped subject stands for. A line 'to a group' uses the plural given. A thought is plain and short.
+            - Tone and source cues set the register of the whole sentence. A word that differs from the usual one applies to that line only.
         "}.trim_end());
         prompt.push_str(if request.image.is_some() || !request.page_images.is_empty() {
-            "\n- You see the page too. The notes were made by a model that read it with its panels and the whole story: use the picture to check what looks wrong, never to change a pair that the notes settled for the whole work, and never invent a speaker or a listener the notes do not allow."
+            "\n- You see the page too: use it to check what looks wrong, never to change a pair the notes settled or to invent a speaker or listener."
         } else {
-            "\n- The notes stand in for the picture, which you do not see: never invent a speaker or a listener they do not name."
+            "\n- The notes stand in for the picture, which you do not see: never invent a speaker or listener they do not name."
         });
     }
 
-    if request.wants_speaker() {
-        prompt.push_str("\n\n");
-        prompt.push_str(indoc! {"
-            Speaker field:
-            - Each object has `id`, `speaker` and `text`, in that order. Fill `speaker` first, in a few words: 'Speaker>Listener: I-word - you-word' such as 'A>B: em - anh' where A and B are the two characters (or 'narration', or a thought, see below); use the name from the glossary or the context, or a short description such as 'khách hàng' when there is no name.
-            - For a thought or monologue write 'Name>thought: I-word' with the character's name and the first-person word that the character uses aloud (or 'mình'), for example 'Rio>thought: mình'. Use plain 'narration' only for narration that no character thinks or says.
-            - Then write `text` with exactly that pair, and keep the pair of the same Speaker>Listener that the context entries and the earlier lines already show, until the relationship clearly changes.
-        "}.trim_end());
-        if request.has_notes() {
-            prompt.push_str("\n- A segment that has a note takes its speaker and its listener into `speaker` in two or three words each (their sex and age, as in 'young man>girl'), then its pair, word for word: 'young man>girl: anh - em'.");
+    let pages = request.page_images.len();
+    if pages > 0 || request.image.is_some() {
+        prompt.push_str("\n\nImage requirements:\n");
+        if pages > 1 {
+            let _ = write!(
+                prompt,
+                "{pages} consecutive original page images are attached in reading order (the first is page 1); each segment's `page` says which holds it, and a line may answer one from an earlier page.\n"
+            );
+        } else {
+            prompt.push_str("The attached original page image shows the segments.\n");
         }
-    }
-
-    if request.page_images.len() > 1 {
-        prompt.push_str("\n\n");
-        prompt.push_str(&format!(
-            indoc! {"
-                Image requirements:
-                {count} consecutive original page images are attached in reading order: the first image is page 1. Every input segment has a `page` number, and its text is on that page's image. The pages follow each other in the story, so a line can answer someone who spoke on an earlier page: read all the pages as one scene.
-                The red outlines on the images are tagged with numbers: each number is the id of the segment whose text lies inside that outline (ids run on from page to page). Use the outline to find the segment's bubble and follow its tail to the speaker, and read the text itself from the input segments, not from the outlines.
-                Use the images as visual context for who speaks and who listens, whether a bubble is speech, thought, or narration, the characters' gender, age, and mood, and for tone, layout, and ambiguous OCR.
-                Translate only the supplied segments; do not add text seen in the images that is absent from the input segments.
-            "},
-            count = request.page_images.len(),
-        ).trim_end());
-    } else if request.image.is_some() || request.page_images.len() == 1 {
-        prompt.push_str("\n\n");
-        prompt.push_str(indoc! {"
-            Image requirements:
-            When the attached original page image shows red outlines tagged with numbers, each number is the id of the segment whose text lies inside that outline: use the outline to find the segment's bubble and follow its tail to the speaker, and read the text itself from the input segments, not from the outlines.
-            Use the attached original page image as visual context for who speaks and who listens, whether a bubble is speech, thought, or narration, the characters' gender, age, and mood, and for tone, layout, and ambiguous OCR.
-            Translate only the supplied segments; do not add text seen in the image that is absent from the input segments.
-        "}.trim_end());
+        prompt.push_str("A number on a red outline is the id of the segment inside it: follow that balloon's tail to the speaker, but read the text from the input. Use the pictures for speaker, listener, gender, age, mood and unclear OCR. Translate only the supplied segments.");
     }
     if request.story.is_some() {
-        prompt.push_str("\n\n");
-        prompt.push_str(indoc! {"
-            Story so far:
-            The input carries `story_so_far`: a summary of everything translated before these pages. It is context only and is not to be translated. Use it to know who the characters are, how they are related and address each other, and what has happened, so that these pages are read in their place in the story, and keep the names and terms it uses.
-        "}.trim_end());
+        prompt.push_str("\n\nStory so far:\n`story_so_far` summarizes what came before. It is context only, not to be translated: keep its names, terms and ways of address.");
+    }
+    if let Some(max_chars) = request.summarize {
+        let _ = write!(
+            prompt,
+            "\n\nSummary:\nAfter `translations`, write `summary`: `story_so_far` (absent on the first pages) brought up to date with these pages, in {target}. Keep who the characters are, how they are related and address each other, where they are and what has happened, with the names and terms of your translations; invent nothing. Write at most {max_chars} characters (aim for about {aim}); shorten the oldest events first.",
+            target = request.target_language,
+            aim = max_chars * 9 / 10,
+        );
     }
     if request.has_drafts() {
-        prompt.push_str("\n\n");
-        prompt.push_str(indoc! {"
-            Drafts:
-            - A segment may carry a `draft`: a first translation by a model that saw the page and read the whole story. It is a draft, not the answer. Translate every segment yourself from its source text and the picture, and keep of the draft only what is right.
-            - Write the final translation the way a good translator of comics would: all of the meaning of the source and nothing else, in words a native reader would say aloud, with the tone, the humour, the hesitation and the emphasis of the speaker, short enough for the balloon. Do not translate word for word, and do not bend the meaning to make it sound better.
-            - Correct what is wrong in the draft: a mistranslated word, a lost nuance, a wrong name or term (the glossary decides), a word that does not suit the speaker, a word for 'I' or 'you' that is not the one of the notes (the notes win), a sentence that reads like a translation. A segment without a draft is translated the same way.
-        "}.trim_end());
+        prompt.push_str("\n\nDrafts:\n- A `draft` is an earlier translation of its segment. It is a draft, not the answer: check it against the source, keep what is right and fix wrong meaning, names, words of address (the notes win) and unnatural wording.");
     }
     prompt
 }
@@ -1001,6 +938,18 @@ mod tests {
     }
 
     #[test]
+    fn a_request_carries_the_address_guide_of_its_own_language_only() {
+        let system = |language| translation_system_prompt(&TranslationRequest::new(["a"], language));
+        let korean = system(Language::Korean);
+        assert!(korean.contains("Korean address and register") && korean.contains("해요체"));
+        assert!(!korean.contains("Vietnamese") && !korean.contains("タメ口"));
+        assert!(system(Language::French).contains("Vous to strangers"));
+        let vietnamese = system(Language::Vietnamese);
+        assert!(vietnamese.contains("Vietnamese address and subject consistency"));
+        assert!(!vietnamese.contains("address and register:"));
+    }
+
+    #[test]
     fn context_is_reference_only() {
         let request = TranslationRequest::new(["Where is she?"], Language::Japanese)
             .with_context([TranslationContext::new("I saw Alice.", "アリスを見た。")]);
@@ -1136,11 +1085,45 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_is_written_after_the_translations_and_read_back() {
+        let schema = output_schema_with_summary(2, true);
+        let keys: Vec<&str> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["translations", "summary"]);
+        assert_eq!(schema["required"], json!(["translations", "summary"]));
+        assert!(output_schema(2)["properties"].get("summary").is_none());
+
+        let whole = r#"{"translations":[{"id":0,"text":"a"}],"summary":"Mai \"đi\" học.\nXong."}"#;
+        assert_eq!(parse_summary(whole).as_deref(), Some("Mai \"đi\" học. Xong."));
+        // Cut off inside the summary: what was written is kept.
+        let cut = r#"{"translations":[{"id":0,"text":"a"}],"summary":"Mai đi"#;
+        assert_eq!(parse_summary(cut).as_deref(), Some("Mai đi"));
+        // Cut off before it, or never asked for: none.
+        assert_eq!(parse_summary(r#"{"translations":[{"id":0,"te"#), None);
+        assert_eq!(parse_summary(r#"{"translations":[],"summary":""}"#), None);
+    }
+
+    #[test]
+    fn a_request_that_asks_for_the_summary_says_so_in_its_prompt() {
+        let plain = TranslationRequest::new(["a"], Language::English);
+        assert!(!prompts(&plain).unwrap().0.contains("`summary`"));
+        let asked = plain.with_summary(3000);
+        let (system, _) = prompts(&asked).unwrap();
+        assert!(system.contains("at most 3000 characters (aim for about 2700"));
+        // A retry of some lines does not ask again.
+        assert!(asked.select(&[0]).summarize.is_none());
+    }
+
+    #[test]
     fn pages_translated_together_carry_their_page_and_images() {
         let request = two_pages(Language::Vietnamese);
         let (system, user) = prompts(&request).unwrap();
         assert!(system.contains("2 consecutive original page images"));
-        assert!(system.contains("Speaker field:"));
+        assert!(system.contains("`page` says which holds it"));
         let input: serde_json::Value = serde_json::from_str(&user).unwrap();
         assert_eq!(input["segments"][0]["page"], 1);
         assert_eq!(input["segments"][2]["page"], 2);
@@ -1150,21 +1133,6 @@ mod tests {
         let (_, user) = prompts(&single).unwrap();
         let input: serde_json::Value = serde_json::from_str(&user).unwrap();
         assert!(input["segments"][0].get("page").is_none());
-    }
-
-    #[test]
-    fn the_speaker_is_written_between_the_id_and_the_text() {
-        let schema = request_schema(&two_pages(Language::Vietnamese));
-        let item = &schema["properties"]["translations"]["items"];
-        assert_eq!(item["required"], serde_json::json!(["id", "speaker", "text"]));
-        let keys: Vec<&String> = item["properties"].as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["id", "speaker", "text"]);
-
-        let plain = request_schema(&two_pages(Language::English));
-        let item = &plain["properties"]["translations"]["items"];
-        assert_eq!(item["required"], serde_json::json!(["id", "text"]));
-        let single = request_schema(&TranslationRequest::new(["a"], Language::Vietnamese));
-        assert_eq!(single, output_schema(1));
     }
 
     #[test]
@@ -1209,15 +1177,6 @@ mod tests {
         assert!(system.len() > stable.len());
         assert!(!stable.contains("Context requirements"));
         assert!(!stable.contains("Additional instructions"));
-    }
-
-    #[test]
-    fn speakers_are_read_from_whole_and_cut_off_responses() {
-        let whole = r#"{"translations":[{"id":0,"speaker":"A>B: em - anh","text":"A"},{"id":1,"speaker":"narration","text":"B"}]}"#;
-        assert_eq!(speakers(whole), ["A>B: em - anh", "narration"]);
-        let cut = r#"{"translations":[{"id":0,"speaker":"A>B: em - anh","text":"A"},{"id":1,"spea"#;
-        assert_eq!(speakers(cut), ["A>B: em - anh"]);
-        assert!(speakers("not json").is_empty());
     }
 
     #[test]
@@ -1274,11 +1233,8 @@ mod tests {
         assert!(prompt.contains("hair, glasses, build and clothes never decide a gender"));
         assert!(prompt.contains("An older speaker calls himself 'tôi'"));
         assert!(prompt.contains("我 is a plain 'tôi'"));
-        assert!(prompt.contains("さみしがってる"));
+        assert!(prompt.contains("～がる"));
         assert!(prompt.contains("A thought or monologue belongs to a character too"));
-        let mut request = two_pages(Language::Vietnamese);
-        request.instructions = None;
-        assert!(translation_system_prompt(&request).contains("Rio>thought: mình"));
     }
 
     fn pair(speaker: &str, mine: &str) -> Option<crate::ExpectedPair> {
@@ -1291,32 +1247,26 @@ mod tests {
     }
 
     #[test]
-    fn a_page_with_notes_makes_the_model_follow_them_and_write_its_speakers() {
+    fn a_page_with_notes_makes_the_model_follow_them() {
         let plain = TranslationRequest::new(["a", "b"], Language::Vietnamese);
-        assert!(!plain.has_notes() && !plain.wants_speaker());
+        assert!(!plain.has_notes());
         assert!(!translation_rules(&plain).contains("Notes of the analysis"));
 
         let noted = plain
             .clone()
-            .with_pairs(vec![pair("Sasaki", "anh"), None])
-            .with_speakers();
-        assert!(noted.has_notes() && noted.wants_speaker());
+            .with_pairs(vec![pair("Sasaki", "anh"), None]);
+        assert!(noted.has_notes());
         let rules = translation_rules(&noted);
         assert!(rules.contains("Notes of the analysis"));
         assert!(rules.contains("they win over your own reading"));
-        assert!(rules.contains("takes its speaker and its listener into `speaker` in two or three words each"));
         assert!(rules.contains("describe people by sex, age and look, not by name"));
         assert!(rules.contains("A line 'to a group'"));
         assert!(rules.contains("(speaker unknown)"));
         assert!(rules.contains("set the register of the whole sentence"));
-        let schema = request_schema(&noted);
-        assert!(schema["properties"]["translations"]["items"]["properties"]["speaker"].is_object());
         // Another target language has no pronoun pairs to follow.
         let english = TranslationRequest::new(["a", "b"], Language::English)
-            .with_pairs(vec![pair("Sasaki", "I"), None])
-            .with_speakers();
-        assert!(!translation_rules(&english).contains("Notes of the analysis"));
-        assert!(!english.wants_speaker());
+            .with_pairs(vec![pair("Sasaki", "I"), None]);
+        assert!(translation_rules(&english).contains("Notes of the analysis"));
     }
 
     #[test]
@@ -1328,10 +1278,6 @@ mod tests {
         assert_eq!(subset.pairs.len(), 2);
         assert_eq!(subset.pairs[0].as_ref().unwrap().speaker, "C");
         assert_eq!(subset.pairs[1].as_ref().unwrap().speaker, "A");
-        // Without images the page keeps asking for speakers.
-        let mut noted = noted.with_speakers();
-        noted.remove_image();
-        assert!(noted.wants_speaker());
     }
 
     #[test]

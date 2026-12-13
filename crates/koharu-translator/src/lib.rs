@@ -1,6 +1,7 @@
 //! Translation through local and hosted providers.
 
 mod address;
+mod address_guide;
 mod analysis;
 mod backend;
 mod error;
@@ -12,6 +13,7 @@ mod polish;
 mod prompt;
 mod provider;
 mod remote;
+mod review;
 mod script_guard;
 mod story;
 
@@ -27,8 +29,12 @@ use error::{Error, Result};
 use local::LocalTranslator;
 
 pub use analysis::{AnalysisConfig, AnalysisModel, AnalysisPage, AnalysisSelection, PageAnalysis};
-pub use remote::{TokenUsage, Tokens};
+pub use remote::{
+    OpenAiCompatibleConfig, OpenAiCompatibleEndpoint, TokenUsage, Tokens, endpoint_secret_key,
+    is_endpoint_id,
+};
 pub use backend::{ExpectedPair, GlossaryEntry, TranslationContext, TranslationRequest};
+pub use review::ReviewSelection;
 pub use story::StoryLine;
 pub use polish::Polished;
 
@@ -73,12 +79,12 @@ const GLOSSARY_CHARACTER_MAX_ENTRIES: usize = 16;
 /// Address pairs that were given (not guessed) go to every page. At most this many.
 const GLOSSARY_ADDRESS_MAX_ENTRIES: usize = 24;
 /// Asked of the model when a translation opened with a subject its source line does not have.
-const NO_SUBJECT_NOTE: &str = "Strict retry: each of these lines was translated before with a wrong subject: either one (a pronoun or a name) that the source line does not contain, or 'con' / 'cháu' for a speaker who is not shown to be a child or a younger relative of the listener. Translate them again and start no line with a pronoun or a name unless the source line itself contains that subject or form of address. When the source states the speaker (I, 私, 我, 나), use a neutral 'tôi' (or the pronoun that fits the speaker's age and relationship), never 'con' or 'cháu' unless the line shows a family tie. Keep the speaker and the pronoun pair of every line as decided before.";
+const NO_SUBJECT_NOTE: &str = "Retry: each `draft` has a wrong subject: a pronoun or name the source line does not contain, or 'con' / 'cháu' for a speaker not shown to be a child or younger relative of the listener. Fix that and keep the rest, the other words of address included. A speaker the source states (I, 私, 我, 나) is 'tôi' or the word that fits their age and relationship.";
 /// Asked of the model when a translation kept Han, kana or hangul that its language does not use,
 /// or glued several words together.
 fn foreign_script_note(language: Language) -> String {
     format!(
-        "Strict retry: each of these lines was translated before with Japanese, Chinese or Korean characters (kana, kanji, hangul) left in it, and {language} does not use them. Translate the lines again entirely in {language}: write every name and every honorific in Latin letters (Yuu-kun, Rio-chan, Sasaki-san), turn every other word into {language}, and keep no character of those scripts. Write every word on its own, with a space between words, and join no word of another language to it. Keep the speaker, the pronoun pair and the tone of every line as decided before."
+        "Retry: each `draft` kept characters of another language or glued words together. Write it entirely in {language} and its own script, names and honorifics included, with the normal spacing between words. Keep the words of address and the tone."
     )
 }
 /// Source text of this many previous pages also counts when picking a page's entries, so
@@ -284,21 +290,47 @@ pub struct Translator {
     story: Arc<std::sync::Mutex<polish::Story>>,
     client: reqwest::Client,
     device: Device,
+    /// The most tokens a page image may take for a local model that reads pictures.
+    image_tokens: Arc<std::sync::atomic::AtomicU32>,
+    /// The summary of the work a local model wrote with its last translation, for the pipeline
+    /// to take (see `take_story_update`).
+    story_update: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 struct LoadedLocal {
     model: Option<String>,
     quantization: Option<String>,
+    image_tokens: u32,
     translator: Arc<LocalTranslator>,
 }
 
 impl LoadedLocal {
-    fn matches(&self, selection: &ModelSelection) -> bool {
-        self.model == selection.model && self.quantization == selection.quantization
+    fn matches(&self, selection: &ModelSelection, image_tokens: u32) -> bool {
+        self.model == selection.model
+            && self.quantization == selection.quantization
+            && self.image_tokens == image_tokens
     }
 }
 
 impl Translator {
+    /// The summary of the work the model wrote with its last translation, when the request asked
+    /// for it (`TranslationRequest::with_summary`); empties the record. None when it was not
+    /// asked, or did not write one: the summary is then written by `summarize_story`.
+    pub fn take_story_update(&self) -> Option<String> {
+        self.story_update
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
+    /// Sets the most tokens a page image may take for a local model that reads pictures: the
+    /// higher it is, the sharper the pages are read and the more memory and time every request
+    /// takes. A model already loaded with another value is loaded again at its next use.
+    pub fn set_image_tokens(&self, tokens: u32) {
+        self.image_tokens
+            .store(tokens, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The tokens the models of the providers have used (by provider and model) since the last
     /// `reset_token_usage`: the analysis, the translations and the glossary included. The local
     /// model uses no provider and is not counted.
@@ -326,6 +358,10 @@ impl Translator {
             story: Arc::new(std::sync::Mutex::new(polish::Story::default())),
             client: koharu_runtime::http_client()?,
             device,
+            image_tokens: Arc::new(std::sync::atomic::AtomicU32::new(
+                local::DEFAULT_IMAGE_TOKENS,
+            )),
+            story_update: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -345,12 +381,14 @@ impl Translator {
         if selection.provider != Provider::Local {
             return true;
         }
+        // A model loaded with another image detail is loaded again at its next use.
+        let image_tokens = self.image_tokens.load(std::sync::atomic::Ordering::Relaxed);
         self.local
             .try_lock()
             .map(|loaded| {
                 loaded
                     .as_ref()
-                    .is_some_and(|loaded| loaded.matches(selection))
+                    .is_some_and(|loaded| loaded.matches(selection, image_tokens))
             })
             .unwrap_or(true)
     }
@@ -410,6 +448,12 @@ impl Translator {
         }
 
         let generation = generation.for_model(selection);
+        // The review model may read the pages even when the translation model does not.
+        let review_pictures = if request.review.is_some() {
+            request.images()
+        } else {
+            Vec::new()
+        };
 
         if request.context.is_empty() {
             request.context = self.recall(request.target_language);
@@ -478,174 +522,21 @@ impl Translator {
         } else {
             script_guard::latinize_all(translated)
         };
-        let translated = if request.target_language == Language::Vietnamese
-            && selection.provider == Provider::Local
-        {
-            self.with_consistent_pairs(selection, generation, &request, translated)
-                .await
-        } else {
-            translated
-        };
         let translated = if request.target_language == Language::Vietnamese {
             self.without_invented_subjects(selection, generation, &request, translated)
                 .await
         } else {
             translated
         };
-        let translated = if request.target_language.uses_cjk() {
-            translated
-        } else {
-            self.without_foreign_script(selection, generation, &request, translated)
-                .await
-        };
+        let translated = self
+            .without_foreign_script(selection, generation, &request, translated)
+            .await;
+        let translated = self
+            .reviewed_address(&request, &review_pictures, translated)
+            .await;
         self.remember(request.target_language, &request.segments, &translated);
         tracing::Span::current().record("outcome", "completed");
         Ok((provider_id, translated))
-    }
-
-    /// Keeps the pronoun pairs of the work consistent. For every line the model wrote who
-    /// speaks to whom and the pair of pronouns. A line whose pair (or self pronoun) differs from
-    /// the pair of its direction is translated again with that pair spelled out. A page the
-    /// analysis read has a pair for every line in its notes: its lines are held to those instead
-    /// of to the rest of their direction. The pairs the final translations show are remembered,
-    /// and a pair with enough evidence is locked: it goes to every later page as a glossary
-    /// `address` entry.
-    async fn with_consistent_pairs(
-        &self,
-        selection: &ModelSelection,
-        generation: GenerationConfig,
-        request: &TranslationRequest,
-        mut translated: Vec<String>,
-    ) -> Vec<String> {
-        let Ok(local) = self.local(selection).await else {
-            return translated;
-        };
-        let speakers = local.take_speakers();
-        let declare = |speakers: &std::collections::HashMap<String, String>, index: usize| {
-            speakers
-                .get(&request.segments[index])
-                .and_then(|speaker| address::parse_declared(speaker))
-        };
-        let think = |speakers: &std::collections::HashMap<String, String>, index: usize| {
-            speakers
-                .get(&request.segments[index])
-                .and_then(|speaker| address::parse_thought(speaker))
-        };
-        let mut declared: Vec<Option<address::Declared>> = (0..translated.len())
-            .map(|index| declare(&speakers, index))
-            .collect();
-        let mut thoughts: Vec<Option<address::Thought>> = (0..translated.len())
-            .map(|index| think(&speakers, index))
-            .collect();
-        // What the notes of the page decided for each line, when the analysis read the page.
-        let expected: Vec<Option<address::Declared>> = request
-            .pairs
-            .iter()
-            .map(|pair| pair.as_ref().and_then(address::Declared::expected))
-            .collect();
-        let noted = expected.iter().any(Option::is_some);
-        if declared.iter().all(Option::is_none) && !noted {
-            return translated;
-        }
-        let (pair_flagged, thought_flagged) = self
-            .pairs
-            .lock()
-            .map(|book| {
-                let pairs = if noted {
-                    address::conflicts_with_notes(&expected, &declared, &translated)
-                } else {
-                    book.conflicts(&declared, &translated)
-                };
-                (
-                    pairs,
-                    book.thought_conflicts(&thoughts, &declared, &translated),
-                )
-            })
-            .unwrap_or_default();
-        let mut flagged: Vec<usize> = pair_flagged
-            .iter()
-            .chain(&thought_flagged)
-            .copied()
-            .collect();
-        flagged.sort_unstable();
-        flagged.dedup();
-        if !flagged.is_empty() {
-            let note = self
-                .pairs
-                .lock()
-                .map(|book| {
-                    let mut notes: Vec<String> = Vec::new();
-                    if !pair_flagged.is_empty() {
-                        notes.push(if noted {
-                            address::notes_note(&expected, &flagged, &pair_flagged)
-                        } else {
-                            book.note(&declared, &pair_flagged)
-                        });
-                    }
-                    if !thought_flagged.is_empty() {
-                        notes.push(book.thought_note(&thoughts, &declared, &thought_flagged));
-                    }
-                    notes.join("\n")
-                })
-                .unwrap_or_default();
-            tracing::warn!(
-                count = flagged.len(),
-                sources = ?preview(&request.segments, &flagged),
-                "lines use another pair of pronouns than the rest of their direction; translating them again"
-            );
-            let mut retry = request.select(&flagged);
-            retry.drop_images();
-            retry.instructions = Some(match retry.instructions.take() {
-                Some(instructions) if !instructions.trim().is_empty() => {
-                    format!("{instructions}\n\n{note}")
-                }
-                _ => note,
-            });
-            match self.translate_segments(selection, generation, &retry).await {
-                Ok(retried) if retried.len() == flagged.len() => {
-                    let fresh = local.take_speakers();
-                    for (&index, text) in flagged.iter().zip(retried) {
-                        translated[index] = text;
-                        declared[index] = declare(&fresh, index);
-                        thoughts[index] = think(&fresh, index);
-                    }
-                }
-                Ok(_) => tracing::warn!(
-                    "the pronoun retry returned the wrong number of lines; keeping the first"
-                ),
-                Err(error) => {
-                    tracing::warn!(%error, "the pronoun retry failed; keeping the first translation");
-                }
-            }
-            // A line that still disagrees is no evidence for any pair.
-            let still = self
-                .pairs
-                .lock()
-                .map(|book| {
-                    if noted {
-                        address::conflicts_with_notes(&expected, &declared, &translated)
-                    } else {
-                        book.conflicts(&declared, &translated)
-                    }
-                })
-                .unwrap_or_default();
-            for index in still {
-                declared[index] = None;
-            }
-        }
-        // A page with notes names its people by what they look like, not by name, and the notes
-        // decide its words: what the model wrote for them is no evidence of a pair between two
-        // characters, so nothing is learned from it.
-        if noted {
-            return translated;
-        }
-        if let Ok(mut book) = self.pairs.lock() {
-            let locked = book.learn(&declared, &translated);
-            if locked > 0 {
-                tracing::info!(locked, pairs = ?book.entries(), "pronoun pairs locked for this work");
-            }
-        }
-        translated
     }
 
     /// The names of the glossary: a line that holds one of them may rightly start with it.
@@ -692,10 +583,7 @@ impl Translator {
             sources = ?preview(&request.segments, &flagged),
             "translations open with a subject the source does not have; translating them again"
         );
-        let mut retry = request.select(&flagged);
-        if selection.provider == Provider::Local {
-            retry.drop_images();
-        }
+        let mut retry = request.fix(&flagged, &translated);
         retry.instructions = Some(match retry.instructions.take() {
             Some(instructions) if !instructions.trim().is_empty() => {
                 format!("{instructions}\n\n{NO_SUBJECT_NOTE}")
@@ -749,7 +637,11 @@ impl Translator {
     ) -> Vec<String> {
         let leaks = |index: usize, translated: &[String]| {
             loop_guard::needs_translation(&request.segments[index])
-                && (script_guard::leaks_foreign_script(&request.segments[index], &translated[index])
+                && (script_guard::leaks_foreign_script(
+                    &request.segments[index],
+                    &translated[index],
+                    request.target_language,
+                )
                     || script_guard::has_glued_words(&translated[index]))
         };
         let flagged: Vec<usize> = (0..translated.len())
@@ -764,10 +656,7 @@ impl Translator {
             "translations keep a foreign script or glue words together; translating them again"
         );
         let note = foreign_script_note(request.target_language);
-        let mut retry = request.select(&flagged);
-        if selection.provider == Provider::Local {
-            retry.drop_images();
-        }
+        let mut retry = request.fix(&flagged, &translated);
         retry.instructions = Some(match retry.instructions.take() {
             Some(instructions) if !instructions.trim().is_empty() => {
                 format!("{instructions}\n\n{note}")
@@ -777,7 +666,11 @@ impl Translator {
         match self.translate_segments(selection, generation, &retry).await {
             Ok(retried) if retried.len() == flagged.len() => {
                 for (&index, text) in flagged.iter().zip(retried) {
-                    translated[index] = script_guard::latinize_honorifics(&text);
+                    translated[index] = if request.target_language.uses_cjk() {
+                        text
+                    } else {
+                        script_guard::latinize_honorifics(&text)
+                    };
                 }
                 let still: Vec<usize> = flagged
                     .iter()
@@ -1135,12 +1028,7 @@ impl Translator {
             sources = ?preview(&request.segments, &redo),
             "reasoning pass produced looping segments; translating them again without reasoning"
         );
-        let mut retry = request.select(&redo);
-        if selection.provider == Provider::Local {
-            // Encoding the page images on CPU takes minutes per call, so the local retry is
-            // text only.
-            retry.drop_images();
-        }
+        let retry = request.retry(&redo);
         let mut failed: Vec<usize> = Vec::new();
         let without_reasoning = GenerationConfig {
             reasoning: Some(false),
@@ -1207,11 +1095,17 @@ impl Translator {
         request: &TranslationRequest,
     ) -> anyhow::Result<Vec<String>> {
         if selection.provider == Provider::Local {
-            Ok(self
-                .local(selection)
-                .await?
-                .translate(request.clone(), generation)
-                .await?)
+            let local = self.local(selection).await?;
+            let translated = local.translate(request.clone(), generation).await?;
+            let summary = local.take_summary();
+            if let (Some(max_chars), Some(summary)) = (request.summarize, summary) {
+                *self
+                    .story_update
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) =
+                    Some(story::clip(&summary, max_chars));
+            }
+            Ok(translated)
         } else {
             let providers = self.providers.read()?.clone();
             Ok(remote::translate(&self.client, &providers, selection, &generation, request).await?)
@@ -1245,15 +1139,19 @@ impl Translator {
         slot: &tokio::sync::Mutex<Option<LoadedLocal>>,
         selection: &ModelSelection,
     ) -> Result<Arc<LocalTranslator>> {
+        let image_tokens = self.image_tokens.load(std::sync::atomic::Ordering::Relaxed);
         let mut loaded = slot.lock().await;
         if loaded
             .as_ref()
-            .is_none_or(|loaded| !loaded.matches(selection))
+            .is_none_or(|loaded| !loaded.matches(selection, image_tokens))
         {
             *loaded = Some(LoadedLocal {
                 model: selection.model.clone(),
                 quantization: selection.quantization.clone(),
-                translator: Arc::new(LocalTranslator::load(self.device.clone(), selection).await?),
+                image_tokens,
+                translator: Arc::new(
+                    LocalTranslator::load(self.device.clone(), selection, image_tokens).await?,
+                ),
             });
         }
         Ok(Arc::clone(

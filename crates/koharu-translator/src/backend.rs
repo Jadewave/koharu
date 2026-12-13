@@ -7,7 +7,8 @@ use image::{DynamicImage, ImageEncoder, RgbImage, codecs::jpeg::JpegEncoder};
 
 use crate::Language;
 
-const MAX_IMAGE_DIMENSION: u32 = 2048;
+/// The longest side, in pixels, the page images of a request are shrunk to unless it says otherwise.
+pub const DEFAULT_IMAGE_SIDE: u32 = 2048;
 const JPEG_QUALITY: u8 = 88;
 
 /// The words a line must use for "I" and "you", as the notes of the analysis decided them for
@@ -37,12 +38,17 @@ pub struct TranslationRequest {
     pub segment_pages: Vec<usize>,
     /// The summary of the whole work translated before this request, for context only.
     pub story: Option<String>,
+    /// The longest side, in pixels, the page images are shrunk to before they are sent.
+    pub image_side: u32,
+    /// Asks the model to write, with the translations, the summary of the work so far (at most
+    /// this many characters), so that the pages are read once for both. Only the local model
+    /// does it; the others have the summary written by a request of its own.
+    pub summarize: Option<usize>,
+    /// The model that reviews the words of address once the request is translated.
+    pub review: Option<crate::ReviewSelection>,
     /// For each segment, the words its notes decided for it (`None` where the notes give none).
     /// Empty when the page has no notes. The translation is held to them.
     pub pairs: Vec<Option<ExpectedPair>>,
-    /// Asks the model to write `speaker` before every `text` although no page image is attached,
-    /// so that what it wrote can be checked against `pairs`.
-    pub speakers: bool,
     /// For each segment, a first translation made by a model that saw the page (empty where it
     /// made none). The translator reads it as a draft to improve, not as the answer. Empty when
     /// there are no drafts.
@@ -65,8 +71,10 @@ impl TranslationRequest {
             page_images: Vec::new(),
             segment_pages: Vec::new(),
             story: None,
+            review: None,
+            image_side: DEFAULT_IMAGE_SIDE,
+            summarize: None,
             pairs: Vec::new(),
-            speakers: false,
             drafts: Vec::new(),
         }
     }
@@ -112,6 +120,27 @@ impl TranslationRequest {
         self
     }
 
+    /// Has the model write the summary of the work with the translations (see `summarize`).
+    #[must_use]
+    pub fn with_summary(mut self, max_chars: usize) -> Self {
+        self.summarize = Some(max_chars);
+        self
+    }
+
+    /// Sets the longest side, in pixels, the page images are shrunk to before they are sent.
+    #[must_use]
+    pub fn with_image_side(mut self, side: u32) -> Self {
+        self.image_side = side.max(256);
+        self
+    }
+
+    /// Has the words of address of the translation reviewed by this model once it is made.
+    #[must_use]
+    pub fn with_review(mut self, review: crate::ReviewSelection) -> Self {
+        self.review = Some(review);
+        self
+    }
+
     /// The words the notes of the page decided for every segment (see `pairs`). `pairs` must
     /// have one entry for each segment, else it is ignored.
     #[must_use]
@@ -147,13 +176,6 @@ impl TranslationRequest {
         !self.drafts.is_empty()
     }
 
-    /// Makes the model write who speaks to whom before each translation (see `speakers`).
-    #[must_use]
-    pub fn with_speakers(mut self) -> Self {
-        self.speakers = true;
-        self
-    }
-
     /// Whether the page was read by the analysis: its notes are in the instructions.
     pub(crate) fn has_notes(&self) -> bool {
         !self.pairs.is_empty()
@@ -178,16 +200,36 @@ impl TranslationRequest {
         if self.drafts.len() == self.segments.len() {
             subset.drafts = indices.iter().map(|&index| self.drafts[index].clone()).collect();
         }
+        // The summary belongs to the whole request: a retry of some of its lines must not
+        // write another one over it.
+        subset.summarize = None;
         subset
     }
 
-    /// Whether the model writes a `speaker` (who speaks to whom, and the pronoun pair) before
-    /// each translation. Only requests built for the local model ask for it: those with page
-    /// images, and those that were told to (`speakers`, for a page with notes, which has no
-    /// image). Only when the target is Vietnamese, the language that needs a pronoun pair.
-    pub(crate) fn wants_speaker(&self) -> bool {
-        self.target_language == Language::Vietnamese
-            && (!self.segment_pages.is_empty() || self.speakers)
+    /// The request that translates the lines at `indices` again. When that is all of them it
+    /// keeps its pictures and notes. Otherwise the lines are numbered again from 0, which the numbers
+    /// drawn on the pictures would no longer match: it is text only, and the notes of the
+    /// analysis are numbered again to match.
+    pub(crate) fn retry(&self, indices: &[usize]) -> Self {
+        let mut retry = self.select(indices);
+        if indices.iter().copied().eq(0..self.segments.len()) {
+            return retry;
+        }
+        retry.drop_images();
+        retry.segment_pages.clear();
+        retry.instructions = retry
+            .instructions
+            .map(|instructions| renumber_notes(&instructions, indices));
+        retry
+    }
+
+    /// A `retry` of lines that only need a fix: the model reads the translation it is to
+    /// correct as a draft, so it keeps the words of address, and needs no story of the work.
+    pub(crate) fn fix(&self, indices: &[usize], translated: &[String]) -> Self {
+        let mut fix = self.retry(indices);
+        fix.drafts = indices.iter().map(|&index| translated[index].clone()).collect();
+        fix.story = None;
+        fix
     }
 
     /// Drops every image: retries are text only because encoding images on a CPU is slow.
@@ -205,10 +247,10 @@ impl TranslationRequest {
 
     pub(crate) fn prepare_image(&mut self) -> anyhow::Result<()> {
         if let Some(image) = self.image.as_ref() {
-            self.image = Some(shrink(image)?);
+            self.image = Some(shrink_to(image, self.image_side)?);
         }
         for image in &mut self.page_images {
-            *image = shrink(image)?;
+            *image = shrink_to(image, self.image_side)?;
         }
         Ok(())
     }
@@ -219,9 +261,34 @@ impl TranslationRequest {
     }
 }
 
-/// The image scaled down so that its longest side is at most `MAX_IMAGE_DIMENSION`.
-fn shrink(image: &Arc<DynamicImage>) -> anyhow::Result<Arc<DynamicImage>> {
-    shrink_to(image, MAX_IMAGE_DIMENSION)
+/// The notes of the analysis (see `PageAnalysis::instructions`) hold one `- {id} ...` entry
+/// per segment. Keeps the entries of the segments at `indices` and gives each its new number.
+fn renumber_notes(instructions: &str, indices: &[usize]) -> String {
+    let mut in_notes = false;
+    let mut in_segments = false;
+    let mut kept = Vec::new();
+    for line in instructions.split('\n') {
+        if line.starts_with("Notes on this page") {
+            in_notes = true;
+        } else if line.is_empty() {
+            in_notes = false;
+            in_segments = false;
+        } else if in_notes && line == "Segments:" {
+            in_segments = true;
+        } else if in_segments
+            && let Some((id, rest)) = line
+                .strip_prefix("- ")
+                .and_then(|entry| entry.split_once(' '))
+            && let Ok(id) = id.parse::<usize>()
+        {
+            if let Some(position) = indices.iter().position(|&index| index == id) {
+                kept.push(format!("- {position} {rest}"));
+            }
+            continue;
+        }
+        kept.push(line.to_owned());
+    }
+    kept.join("\n")
 }
 
 /// The image scaled down so that its longest side is at most `maximum` pixels.
@@ -324,6 +391,32 @@ impl TranslationContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retry_is_text_only_and_its_notes_follow_the_new_numbers() {
+        let blank = Arc::new(DynamicImage::new_rgb8(1, 1));
+        let request = TranslationRequest::new(["a", "b", "c"], Language::Vietnamese)
+            .with_image(blank)
+            .with_story("story")
+            .with_instructions(
+                "- 1 is my own rule\n\nNotes on this page from a vision model.\nPeople on this page:\n- 2 men\nSegments:\n- 0 speech: x\n- 2 speech: y\n\nGlossary:\n- name: A = B",
+            );
+        let translated = ["A", "B", "C"].map(str::to_owned);
+
+        let fix = request.fix(&[2], &translated);
+
+        assert_eq!(fix.segments, ["c"]);
+        assert_eq!(fix.drafts, ["C"]);
+        assert!(fix.image.is_none() && fix.story.is_none());
+        assert_eq!(
+            fix.instructions.as_deref(),
+            Some(
+                "- 1 is my own rule\n\nNotes on this page from a vision model.\nPeople on this page:\n- 2 men\nSegments:\n- 0 speech: y\n\nGlossary:\n- name: A = B"
+            )
+        );
+        assert!(request.retry(&[0]).story.is_some());
+        assert!(request.retry(&[0, 1, 2]).image.is_some());
+    }
 
     #[test]
     fn the_analysis_picture_is_lossless_webp() {

@@ -50,10 +50,80 @@ const FIELD_HINTS: [(&str, &[&str]); 5] = [
     ("presence_penalty", &["presence_penalty"]),
 ];
 
+/// How "do not think" is asked. No single field works everywhere, and a server may accept one
+/// it does not understand and go on thinking, so the answer is checked and the next way is
+/// tried when the model still thought.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThinkingOff {
+    /// `reasoning_effort: "none"` with `chat_template_kwargs.enable_thinking: false`.
+    Template,
+    /// `thinking: {"type": "disabled"}`, the DeepSeek API's own field (also GLM and Kimi).
+    Thinking,
+    /// `reasoning: {"enabled": false}`, the field of routers such as OpenRouter.
+    Reasoning,
+}
+
+impl ThinkingOff {
+    /// The ways to try for `model`, the likeliest first.
+    fn ways(model: &str) -> [Self; 3] {
+        if model.to_lowercase().contains("deepseek") {
+            [Self::Thinking, Self::Template, Self::Reasoning]
+        } else {
+            [Self::Template, Self::Thinking, Self::Reasoning]
+        }
+    }
+
+    /// Rewrites a body built the `Template` way.
+    fn apply(self, body: &mut serde_json::Value) {
+        let (field, value) = match self {
+            Self::Template => return,
+            Self::Thinking => ("thinking", serde_json::json!({ "type": "disabled" })),
+            Self::Reasoning => ("reasoning", serde_json::json!({ "enabled": false })),
+        };
+        if let Some(object) = body.as_object_mut() {
+            object.remove("reasoning_effort");
+            object.remove("chat_template_kwargs");
+            object.insert(field.to_owned(), value);
+        }
+    }
+}
+
+/// The index in `ThinkingOff::ways` that each endpoint and model is at. Past the last one,
+/// none of them stopped the thinking.
+fn thinking_ways() -> &'static Mutex<HashMap<String, usize>> {
+    static WAYS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    WAYS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_way(key: &str, way: usize) {
+    if let Ok(mut ways) = thinking_ways().lock() {
+        ways.insert(key.to_owned(), way);
+    }
+}
+
+/// Between the id of an endpoint and the name of a model on it: `nvidia::meta/llama-3`.
+const ENDPOINT_SEPARATOR: &str = "::";
+
+/// An OpenAI-compatible server besides the default one. Its models are listed as
+/// `{id}::{model}`; its API key is the secret `openai-compatible-{id}` (or the variable
+/// `KOHARU_OPENAI_COMPATIBLE_{ID}_API_KEY`).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct OpenAiCompatibleEndpoint {
+    /// Lowercase letters, digits and dashes: it prefixes the models of the endpoint and names its
+    /// secret, so it stays the same when the endpoint is renamed.
+    pub id: String,
+    /// What the models of this endpoint are listed under.
+    pub name: String,
+    pub base_url: Option<Url>,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(default)]
 pub struct OpenAiCompatibleConfig {
+    /// The default endpoint: its models and its secret (`openai-compatible`) have no prefix.
     pub base_url: Option<Url>,
+    /// The other endpoints.
+    pub endpoints: Vec<OpenAiCompatibleEndpoint>,
 }
 
 impl Default for OpenAiCompatibleConfig {
@@ -62,7 +132,47 @@ impl Default for OpenAiCompatibleConfig {
             base_url: Some(
                 Url::parse(DEFAULT_BASE_URL).expect("default OpenAI-compatible URL is valid"),
             ),
+            endpoints: Vec::new(),
         }
+    }
+}
+
+/// The name of the secret that holds the API key of the endpoint `id`.
+#[must_use]
+pub fn endpoint_secret_key(id: &str) -> String {
+    format!("openai-compatible-{id}")
+}
+
+/// Whether `id` can name an endpoint: it ends up in a secret name and in model names.
+#[must_use]
+pub fn is_endpoint_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Where a model lives: the server's base URL and secret, and the model's name on it.
+struct Target<'a> {
+    base_url: Option<&'a Url>,
+    secret: String,
+    model: &'a str,
+}
+
+fn target<'a>(config: &'a OpenAiCompatibleConfig, model: &'a str) -> Target<'a> {
+    if let Some((id, name)) = model.split_once(ENDPOINT_SEPARATOR)
+        && let Some(endpoint) = config.endpoints.iter().find(|endpoint| endpoint.id == id)
+    {
+        return Target {
+            base_url: endpoint.base_url.as_ref(),
+            secret: endpoint_secret_key(id),
+            model: name,
+        };
+    }
+    Target {
+        base_url: config.base_url.as_ref(),
+        secret: "openai-compatible".to_owned(),
+        model,
     }
 }
 
@@ -119,7 +229,9 @@ pub(super) async fn chat_json(
     generation: &GenerationConfig,
     chat: Chat,
 ) -> Result<String> {
-    let api_key = koharu_secrets::get("openai-compatible")?;
+    let target = target(config, model);
+    let model = target.model;
+    let api_key = koharu_secrets::get(&target.secret)?;
     let user_content = if chat.images.is_empty() {
         MessageContent::Text(chat.user)
     } else {
@@ -163,24 +275,56 @@ pub(super) async fn chat_json(
         },
     };
     let body = serde_json::to_value(&body).context("failed to encode the request")?;
-    let url = endpoint(config.base_url.as_ref(), "chat/completions");
+    let url = endpoint(target.base_url, "chat/completions");
     let key = format!("{url}|{model}");
     let mut dropped = remembered_drops(&key);
-    let response: ChatResponse = loop {
-        let http = client.post(&url).json(&without_fields(&body, &dropped));
+    let ways = ThinkingOff::ways(model);
+    let thinking_off = generation.reasoning == Some(false);
+    let mut way = thinking_ways()
+        .lock()
+        .ok()
+        .and_then(|ways| ways.get(&key).copied())
+        .unwrap_or(0);
+    loop {
+        let mut sent = without_fields(&body, &dropped);
+        if thinking_off {
+            // With every way tried in vain, the likeliest one is sent.
+            ways.get(way).unwrap_or(&ways[0]).apply(&mut sent);
+        }
+        let http = client.post(&url).json(&sent);
         let http = match &api_key {
             Some(api_key) => http.bearer_auth(api_key.expose_secret()),
             None => http,
         };
-        match send_json("openai-compatible", http).await {
-            Ok(response) => break response,
+        let response: ChatResponse = match send_json("openai-compatible", http).await {
+            Ok(response) => response,
             Err(error) => {
-                let more = match &error {
+                let (more, next_way) = match &error {
                     Error::Api {
                         status, message, ..
-                    } if matches!(*status, 400 | 422) => rejected_fields(message, &dropped),
-                    _ => Vec::new(),
+                    } if matches!(*status, 400 | 422) => {
+                        // A way other than the first field set adds a field of its own, which
+                        // the server may name, or may be the one it refuses without saying.
+                        let own_field = thinking_off
+                            && ways.get(way).is_some_and(|w| *w != ThinkingOff::Template);
+                        if own_field && names_thinking(message) {
+                            (Vec::new(), true)
+                        } else {
+                            let more = rejected_fields(message, &dropped);
+                            let next = own_field && more.is_empty() && !is_unrelated(message);
+                            (more, next)
+                        }
+                    }
+                    _ => (Vec::new(), false),
                 };
+                if next_way {
+                    way += 1;
+                    tracing::warn!(
+                        "openai-compatible server rejected the switch for thinking; trying another"
+                    );
+                    remember_way(&key, way);
+                    continue;
+                }
                 if more.is_empty() {
                     return Err(error);
                 }
@@ -189,16 +333,37 @@ pub(super) async fn chat_json(
                     "openai-compatible server rejected optional request fields; sending again without them"
                 );
                 dropped.extend(more);
+                continue;
+            }
+        };
+        remember_drops(&key, &dropped);
+        let thought = response.thought();
+        let choice = response
+            .choices
+            .into_iter()
+            .next()
+            .context("OpenAI-compatible backend returned no choices")?;
+        let answer = answer_text(choice);
+        if thinking_off && thought && way < ways.len() {
+            way += 1;
+            remember_way(&key, way);
+            if way < ways.len() {
+                tracing::warn!(
+                    next = ?ways[way],
+                    "the model still thought with reasoning off; asking it another way"
+                );
+                // An answer that did arrive is kept: only the next request changes.
+                if answer.is_err() {
+                    continue;
+                }
+            } else {
+                tracing::warn!(
+                    "no known way turns the thinking of this model off; raise the maximum tokens"
+                );
             }
         }
-    };
-    remember_drops(&key, &dropped);
-    let choice = response
-        .choices
-        .into_iter()
-        .next()
-        .context("OpenAI-compatible backend returned no choices")?;
-    Ok(answer_text(choice)?)
+        return Ok(answer?);
+    }
 }
 
 /// What the server refused before for this endpoint and model, so that a later request does
@@ -236,6 +401,19 @@ fn without_fields(body: &serde_json::Value, dropped: &[&str]) -> serde_json::Val
     body
 }
 
+/// Whether an error is about something that leaving out a field cannot fix.
+fn is_unrelated(message: &str) -> bool {
+    let message = message.to_lowercase();
+    ["api key", "api_key", "authorization", "image", "model", "token", "context"]
+        .iter()
+        .any(|word| message.contains(word))
+}
+
+fn names_thinking(message: &str) -> bool {
+    let message = message.to_lowercase();
+    message.contains("thinking") || message.contains("reasoning")
+}
+
 /// The optional fields a 400 or 422 answer is about. When it names none of them, the next
 /// field of `OPTIONAL_FIELDS` is tried (unless the message is about something else a retry
 /// cannot fix, such as the key, the image or the model), so a server that refuses a field
@@ -252,8 +430,7 @@ fn rejected_fields(message: &str, dropped: &[&'static str]) -> Vec<&'static str>
     if !named.is_empty() {
         return named;
     }
-    let unrelated = ["api key", "api_key", "authorization", "image", "model", "token", "context"];
-    if unrelated.iter().any(|word| message.contains(word)) {
+    if is_unrelated(&message) {
         return Vec::new();
     }
     OPTIONAL_FIELDS
@@ -348,29 +525,64 @@ fn last_translations_object(text: &str) -> Option<&str> {
 }
 
 pub(super) async fn models(client: &Client, config: &OpenAiCompatibleConfig) -> Result<Vec<Model>> {
-    let api_key = koharu_secrets::get("openai-compatible")?;
+    let default = list_models(client, config.base_url.as_ref(), "openai-compatible").await;
+    let mut models = Vec::new();
+    match default {
+        Ok(ids) => models.extend(ids.into_iter().map(|id| Model {
+            provider: Provider::OpenAiCompatible,
+            name: display_name(&id),
+            model: Some(id),
+            quantizations: Vec::new(),
+            vision: true,
+            reasoning: true,
+        })),
+        // With no other endpoint the error is the answer; with others, the default server
+        // (often the one of this machine, which nobody started) must not hide them.
+        Err(error) if config.endpoints.is_empty() => return Err(error),
+        Err(error) => {
+            tracing::debug!(error = %format!("{error:#}"), "the default OpenAI-compatible endpoint listed no models");
+        }
+    }
+    for endpoint in &config.endpoints {
+        match list_models(
+            client,
+            endpoint.base_url.as_ref(),
+            &endpoint_secret_key(&endpoint.id),
+        )
+        .await
+        {
+            Ok(ids) => models.extend(ids.into_iter().map(|id| Model {
+                provider: Provider::OpenAiCompatible,
+                name: format!("{} · {}", endpoint.name, display_name(&id)),
+                model: Some(format!("{}{ENDPOINT_SEPARATOR}{id}", endpoint.id)),
+                quantizations: Vec::new(),
+                vision: true,
+                reasoning: true,
+            })),
+            Err(error) => tracing::warn!(
+                endpoint = %endpoint.id,
+                error = %format!("{error:#}"),
+                "failed to list the models of an OpenAI-compatible endpoint"
+            ),
+        }
+    }
+    Ok(models)
+}
+
+/// The ids of the models a server lists.
+async fn list_models(client: &Client, base_url: Option<&Url>, secret: &str) -> Result<Vec<String>> {
+    let api_key = koharu_secrets::get(secret)?;
     // A hosted server (NVIDIA lists over a hundred models) takes longer than the 5 seconds of
     // the client that discovers local servers.
     let request = client
-        .get(endpoint(config.base_url.as_ref(), "models"))
+        .get(endpoint(base_url, "models"))
         .timeout(Duration::from_secs(30));
     let request = match api_key {
         Some(api_key) => request.bearer_auth(api_key.expose_secret()),
         None => request,
     };
     let response: ModelsResponse = send_json("openai-compatible", request).await?;
-    Ok(response
-        .data
-        .into_iter()
-        .map(|model| Model {
-            provider: Provider::OpenAiCompatible,
-            name: display_name(&model.id),
-            model: Some(model.id),
-            quantizations: Vec::new(),
-            vision: true,
-            reasoning: true,
-        })
-        .collect())
+    Ok(response.data.into_iter().map(|model| model.id).collect())
 }
 
 fn endpoint(base_url: Option<&Url>, suffix: &str) -> String {
@@ -450,6 +662,43 @@ struct ImageUrl {
 #[derive(Deserialize)]
 struct ChatResponse {
     choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<Usage>,
+}
+
+impl ChatResponse {
+    /// Whether the model thought before answering: it reports reasoning tokens, or, where no
+    /// count is given, sends the text of its thinking.
+    fn thought(&self) -> bool {
+        let counted = self
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.completion_tokens_details.as_ref())
+            .and_then(|details| details.reasoning_tokens);
+        if let Some(tokens) = counted {
+            return tokens > 0;
+        }
+        self.choices.iter().any(|choice| {
+            let message = &choice.message;
+            [&message.reasoning_content, &message.reasoning]
+                .into_iter()
+                .flatten()
+                .any(|text| !text.trim().is_empty())
+                || matches!(&message.content, Some(Content::Text(text)) if text.contains("</think>"))
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Usage {
+    #[serde(default)]
+    completion_tokens_details: Option<TokenDetails>,
+}
+
+#[derive(Deserialize)]
+struct TokenDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -507,6 +756,27 @@ struct ListedModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_of_another_endpoint_is_found_by_its_prefix() {
+        let config = OpenAiCompatibleConfig {
+            endpoints: vec![OpenAiCompatibleEndpoint {
+                id: "nvidia".into(),
+                name: "NVIDIA".into(),
+                base_url: Some(Url::parse("https://integrate.api.nvidia.com/v1").unwrap()),
+            }],
+            ..OpenAiCompatibleConfig::default()
+        };
+        let other = target(&config, "nvidia::meta/llama-3");
+        assert_eq!(other.model, "meta/llama-3");
+        assert_eq!(other.secret, "openai-compatible-nvidia");
+        assert_eq!(other.base_url.unwrap().as_str(), "https://integrate.api.nvidia.com/v1");
+        // A bare name, or a prefix that names no endpoint, is a model of the default one.
+        let plain = target(&config, "llama3:8b");
+        assert_eq!((plain.model, plain.secret.as_str()), ("llama3:8b", "openai-compatible"));
+        assert_eq!(target(&config, "nobody::x").model, "nobody::x");
+        assert!(is_endpoint_id("my-server2") && !is_endpoint_id("My Server") && !is_endpoint_id(""));
+    }
 
     #[test]
     fn endpoint_preserves_base_path() {
@@ -657,6 +927,38 @@ mod tests {
         // Problems that a retry without a field cannot fix.
         assert!(rejected_fields("Invalid API key provided", &none).is_empty());
         assert!(rejected_fields("image is too large", &none).is_empty());
+    }
+
+    #[test]
+    fn deepseek_is_asked_its_own_way_and_others_as_before() {
+        let body = serde_json::json!({
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"enable_thinking": false},
+        });
+        let mut deepseek = body.clone();
+        ThinkingOff::ways("deepseek/DeepSeek-V4.1-Flash")[0].apply(&mut deepseek);
+        assert_eq!(deepseek, serde_json::json!({"thinking": {"type": "disabled"}}));
+        let mut other = body.clone();
+        ThinkingOff::ways("qwen3")[0].apply(&mut other);
+        assert_eq!(other, body);
+    }
+
+    #[test]
+    fn thinking_is_seen_in_the_count_or_the_text() {
+        let response = |message: serde_json::Value, usage: serde_json::Value| -> ChatResponse {
+            serde_json::from_value(
+                serde_json::json!({"choices": [{"message": message}], "usage": usage}),
+            )
+            .unwrap()
+        };
+        let counted = |n| serde_json::json!({"completion_tokens_details": {"reasoning_tokens": n}});
+        let null = serde_json::Value::Null;
+        let thinking = serde_json::json!({"content": "1", "reasoning_content": "hm"});
+        let plain = serde_json::json!({"content": "1", "reasoning_content": null});
+        assert!(response(plain.clone(), counted(43)).thought());
+        assert!(response(thinking.clone(), null.clone()).thought());
+        assert!(!response(thinking, counted(0)).thought());
+        assert!(!response(plain, null).thought());
     }
 
     #[test]

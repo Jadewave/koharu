@@ -635,14 +635,18 @@ how the story reaches the next page and who is who, and you do not answer for it
 person gets the same label on every page.
 - Answer with the JSON object only."
     );
-    prompt.push_str(pronoun_rules(target));
+    prompt.push_str(&pronoun_rules(target));
     prompt
 }
 
 /// What the target language adds to the rules for the words of "I" and "you".
-fn pronoun_rules(target: Language) -> &'static str {
-    if target == Language::Vietnamese {
-        "
+fn pronoun_rules(target: Language) -> String {
+    if let Some(guide) = crate::address_guide::guide(target) {
+        return format!(
+            "\n\nWords of address in {target} (give the self word and the word for the listener as {target} writes them, empty where it uses none):\n- {guide}"
+        );
+    }
+    "
 
 Vietnamese pronouns for self and you:
 - Pick the pair from the relationship, the ages and the rank, for example 'tôi - cô', \
@@ -677,9 +681,7 @@ polite and neutral), 'các vị' (formal, respectful), 'bọn mày', 'chúng mà
 the source show one: 'tôi' for an adult, 'tớ' or 'mình' for a casual peer. An unknown listener \
 gets no word for 'you' when the sentence allows it (an imperative, no pronoun); when one is \
 needed, 'bạn' (neutral or polite), 'cậu' (casual, peers) and 'mày' only for a rude tone."
-    } else {
-        ""
-    }
+        .to_owned()
 }
 
 /// The pages of the window that starts at the page `next`: its context (the last `overlap`

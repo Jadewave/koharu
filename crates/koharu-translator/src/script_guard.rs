@@ -11,6 +11,8 @@
 //! target language: it is dropped from the words of address, and reported for the text of a
 //! translation so that the line can be translated again.
 
+use crate::Language;
+
 /// Japanese honorifics and what they become after a name in Latin letters. A longer spelling
 /// comes before the shorter one it contains.
 const HONORIFICS: &[(&str, &str)] = &[
@@ -62,8 +64,30 @@ pub(crate) fn has_cjk(text: &str) -> bool {
     text.chars().any(is_cjk_char)
 }
 
+/// A letter of the Latin alphabet, accented ones included. A Cyrillic or Thai name takes no
+/// Latin honorific.
 fn is_latin_letter(character: char) -> bool {
-    character.is_alphabetic() && !is_cjk_char(character)
+    character.is_alphabetic()
+        && matches!(u32::from(character), 0x41..=0x24F | 0x1E00..=0x1EFF)
+}
+
+/// Whether the character belongs to a script that text in `target` does not use. Japanese and
+/// Chinese share Han; the middle dot and the long vowel mark are punctuation in both.
+fn is_foreign_to(character: char, target: Language) -> bool {
+    if !is_cjk_char(character) || matches!(character, '・' | 'ー') {
+        return false;
+    }
+    let code = u32::from(character);
+    let kana = matches!(code, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F);
+    let hangul = matches!(code, 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF);
+    match target {
+        Language::Japanese => hangul,
+        Language::ChineseSimplified | Language::ChineseTraditional | Language::Cantonese => {
+            kana || hangul
+        }
+        Language::Korean => kana,
+        _ => true,
+    }
 }
 
 /// Whether the text written so far ends with a name in Latin letters (a hyphen between the name
@@ -125,12 +149,12 @@ pub(crate) fn address_word(word: &str) -> String {
 /// another script: the text of a name or an honorific that was copied, not a line that was not
 /// translated at all. A line that is the source itself, or mostly of those scripts, is a sound
 /// effect or a sign the model chose to leave, and translating it again would not change it.
-pub(crate) fn leaks_foreign_script(source: &str, translated: &str) -> bool {
+pub(crate) fn leaks_foreign_script(source: &str, translated: &str, target: Language) -> bool {
     let (foreign, letters) = translated
         .chars()
         .filter(|character| character.is_alphanumeric())
         .fold((0usize, 0usize), |(foreign, letters), character| {
-            (foreign + usize::from(is_cjk_char(character)), letters + 1)
+            (foreign + usize::from(is_foreign_to(character, target)), letters + 1)
         });
     foreign > 0 && foreign * 2 <= letters && translated.trim() != source.trim()
 }
@@ -193,12 +217,12 @@ mod tests {
 
     #[test]
     fn only_a_leak_is_reported() {
-        assert!(leaks_foreign_script("りおちゃん", "Em là Rioちゃん của anh"));
-        assert!(!leaks_foreign_script("りおちゃん", "Em là Rio-chan của anh"));
+        assert!(leaks_foreign_script("りおちゃん", "Em là Rioちゃん của anh", Language::Vietnamese));
+        assert!(!leaks_foreign_script("りおちゃん", "Em là Rio-chan của anh", Language::Vietnamese));
         // The line is the source, or mostly of the foreign script: nothing to translate again.
-        assert!(!leaks_foreign_script("ビク", "ビク"));
-        assert!(!leaks_foreign_script("ビクビク", "ビクビクッ"));
-        assert!(!leaks_foreign_script("ゆう", "♡"));
+        assert!(!leaks_foreign_script("ビク", "ビク", Language::Vietnamese));
+        assert!(!leaks_foreign_script("ビクビク", "ビクビクッ", Language::Vietnamese));
+        assert!(!leaks_foreign_script("ゆう", "♡", Language::Vietnamese));
     }
 
     #[test]
@@ -206,5 +230,15 @@ mod tests {
         assert!(!has_cjk("「Xin chào」。、"));
         assert!(has_cjk("a々"));
         assert!(has_cjk("안녕"));
+    }
+
+    #[test]
+    fn a_leak_depends_on_the_target_script() {
+        let source = "りおちゃん";
+        assert!(leaks_foreign_script(source, "리오ちゃん 안녕하세요", Language::Korean));
+        assert!(!leaks_foreign_script(source, "里緒ちゃんは元気", Language::Japanese));
+        assert!(!leaks_foreign_script(source, "里奥・王，你好啊", Language::ChineseSimplified));
+        assert!(leaks_foreign_script(source, "里奥ちゃん，你好啊", Language::ChineseSimplified));
+        assert_eq!(latinize_honorifics("Риоちゃん"), "Риоちゃん");
     }
 }
