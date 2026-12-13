@@ -50,6 +50,57 @@ const FIELD_HINTS: [(&str, &[&str]); 5] = [
     ("presence_penalty", &["presence_penalty"]),
 ];
 
+/// How "do not think" is asked. No single field works everywhere, and a server may accept one
+/// it does not understand and go on thinking, so the answer is checked and the next way is
+/// tried when the model still thought.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThinkingOff {
+    /// `reasoning_effort: "none"` with `chat_template_kwargs.enable_thinking: false`.
+    Template,
+    /// `thinking: {"type": "disabled"}`, the DeepSeek API's own field (also GLM and Kimi).
+    Thinking,
+    /// `reasoning: {"enabled": false}`, the field of routers such as OpenRouter.
+    Reasoning,
+}
+
+impl ThinkingOff {
+    /// The ways to try for `model`, the likeliest first.
+    fn ways(model: &str) -> [Self; 3] {
+        if model.to_lowercase().contains("deepseek") {
+            [Self::Thinking, Self::Template, Self::Reasoning]
+        } else {
+            [Self::Template, Self::Thinking, Self::Reasoning]
+        }
+    }
+
+    /// Rewrites a body built the `Template` way.
+    fn apply(self, body: &mut serde_json::Value) {
+        let (field, value) = match self {
+            Self::Template => return,
+            Self::Thinking => ("thinking", serde_json::json!({ "type": "disabled" })),
+            Self::Reasoning => ("reasoning", serde_json::json!({ "enabled": false })),
+        };
+        if let Some(object) = body.as_object_mut() {
+            object.remove("reasoning_effort");
+            object.remove("chat_template_kwargs");
+            object.insert(field.to_owned(), value);
+        }
+    }
+}
+
+/// The index in `ThinkingOff::ways` that each endpoint and model is at. Past the last one,
+/// none of them stopped the thinking.
+fn thinking_ways() -> &'static Mutex<HashMap<String, usize>> {
+    static WAYS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    WAYS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_way(key: &str, way: usize) {
+    if let Ok(mut ways) = thinking_ways().lock() {
+        ways.insert(key.to_owned(), way);
+    }
+}
+
 /// Between the id of an endpoint and the name of a model on it: `nvidia::meta/llama-3`.
 const ENDPOINT_SEPARATOR: &str = "::";
 
@@ -227,21 +278,53 @@ pub(super) async fn chat_json(
     let url = endpoint(target.base_url, "chat/completions");
     let key = format!("{url}|{model}");
     let mut dropped = remembered_drops(&key);
-    let response: ChatResponse = loop {
-        let http = client.post(&url).json(&without_fields(&body, &dropped));
+    let ways = ThinkingOff::ways(model);
+    let thinking_off = generation.reasoning == Some(false);
+    let mut way = thinking_ways()
+        .lock()
+        .ok()
+        .and_then(|ways| ways.get(&key).copied())
+        .unwrap_or(0);
+    loop {
+        let mut sent = without_fields(&body, &dropped);
+        if thinking_off {
+            // With every way tried in vain, the likeliest one is sent.
+            ways.get(way).unwrap_or(&ways[0]).apply(&mut sent);
+        }
+        let http = client.post(&url).json(&sent);
         let http = match &api_key {
             Some(api_key) => http.bearer_auth(api_key.expose_secret()),
             None => http,
         };
-        match send_json("openai-compatible", http).await {
-            Ok(response) => break response,
+        let response: ChatResponse = match send_json("openai-compatible", http).await {
+            Ok(response) => response,
             Err(error) => {
-                let more = match &error {
+                let (more, next_way) = match &error {
                     Error::Api {
                         status, message, ..
-                    } if matches!(*status, 400 | 422) => rejected_fields(message, &dropped),
-                    _ => Vec::new(),
+                    } if matches!(*status, 400 | 422) => {
+                        // A way other than the first field set adds a field of its own, which
+                        // the server may name, or may be the one it refuses without saying.
+                        let own_field = thinking_off
+                            && ways.get(way).is_some_and(|w| *w != ThinkingOff::Template);
+                        if own_field && names_thinking(message) {
+                            (Vec::new(), true)
+                        } else {
+                            let more = rejected_fields(message, &dropped);
+                            let next = own_field && more.is_empty() && !is_unrelated(message);
+                            (more, next)
+                        }
+                    }
+                    _ => (Vec::new(), false),
                 };
+                if next_way {
+                    way += 1;
+                    tracing::warn!(
+                        "openai-compatible server rejected the switch for thinking; trying another"
+                    );
+                    remember_way(&key, way);
+                    continue;
+                }
                 if more.is_empty() {
                     return Err(error);
                 }
@@ -250,16 +333,37 @@ pub(super) async fn chat_json(
                     "openai-compatible server rejected optional request fields; sending again without them"
                 );
                 dropped.extend(more);
+                continue;
+            }
+        };
+        remember_drops(&key, &dropped);
+        let thought = response.thought();
+        let choice = response
+            .choices
+            .into_iter()
+            .next()
+            .context("OpenAI-compatible backend returned no choices")?;
+        let answer = answer_text(choice);
+        if thinking_off && thought && way < ways.len() {
+            way += 1;
+            remember_way(&key, way);
+            if way < ways.len() {
+                tracing::warn!(
+                    next = ?ways[way],
+                    "the model still thought with reasoning off; asking it another way"
+                );
+                // An answer that did arrive is kept: only the next request changes.
+                if answer.is_err() {
+                    continue;
+                }
+            } else {
+                tracing::warn!(
+                    "no known way turns the thinking of this model off; raise the maximum tokens"
+                );
             }
         }
-    };
-    remember_drops(&key, &dropped);
-    let choice = response
-        .choices
-        .into_iter()
-        .next()
-        .context("OpenAI-compatible backend returned no choices")?;
-    Ok(answer_text(choice)?)
+        return Ok(answer?);
+    }
 }
 
 /// What the server refused before for this endpoint and model, so that a later request does
@@ -297,6 +401,19 @@ fn without_fields(body: &serde_json::Value, dropped: &[&str]) -> serde_json::Val
     body
 }
 
+/// Whether an error is about something that leaving out a field cannot fix.
+fn is_unrelated(message: &str) -> bool {
+    let message = message.to_lowercase();
+    ["api key", "api_key", "authorization", "image", "model", "token", "context"]
+        .iter()
+        .any(|word| message.contains(word))
+}
+
+fn names_thinking(message: &str) -> bool {
+    let message = message.to_lowercase();
+    message.contains("thinking") || message.contains("reasoning")
+}
+
 /// The optional fields a 400 or 422 answer is about. When it names none of them, the next
 /// field of `OPTIONAL_FIELDS` is tried (unless the message is about something else a retry
 /// cannot fix, such as the key, the image or the model), so a server that refuses a field
@@ -313,8 +430,7 @@ fn rejected_fields(message: &str, dropped: &[&'static str]) -> Vec<&'static str>
     if !named.is_empty() {
         return named;
     }
-    let unrelated = ["api key", "api_key", "authorization", "image", "model", "token", "context"];
-    if unrelated.iter().any(|word| message.contains(word)) {
+    if is_unrelated(&message) {
         return Vec::new();
     }
     OPTIONAL_FIELDS
@@ -546,6 +662,43 @@ struct ImageUrl {
 #[derive(Deserialize)]
 struct ChatResponse {
     choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<Usage>,
+}
+
+impl ChatResponse {
+    /// Whether the model thought before answering: it reports reasoning tokens, or, where no
+    /// count is given, sends the text of its thinking.
+    fn thought(&self) -> bool {
+        let counted = self
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.completion_tokens_details.as_ref())
+            .and_then(|details| details.reasoning_tokens);
+        if let Some(tokens) = counted {
+            return tokens > 0;
+        }
+        self.choices.iter().any(|choice| {
+            let message = &choice.message;
+            [&message.reasoning_content, &message.reasoning]
+                .into_iter()
+                .flatten()
+                .any(|text| !text.trim().is_empty())
+                || matches!(&message.content, Some(Content::Text(text)) if text.contains("</think>"))
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Usage {
+    #[serde(default)]
+    completion_tokens_details: Option<TokenDetails>,
+}
+
+#[derive(Deserialize)]
+struct TokenDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -774,6 +927,38 @@ mod tests {
         // Problems that a retry without a field cannot fix.
         assert!(rejected_fields("Invalid API key provided", &none).is_empty());
         assert!(rejected_fields("image is too large", &none).is_empty());
+    }
+
+    #[test]
+    fn deepseek_is_asked_its_own_way_and_others_as_before() {
+        let body = serde_json::json!({
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"enable_thinking": false},
+        });
+        let mut deepseek = body.clone();
+        ThinkingOff::ways("deepseek/DeepSeek-V4.1-Flash")[0].apply(&mut deepseek);
+        assert_eq!(deepseek, serde_json::json!({"thinking": {"type": "disabled"}}));
+        let mut other = body.clone();
+        ThinkingOff::ways("qwen3")[0].apply(&mut other);
+        assert_eq!(other, body);
+    }
+
+    #[test]
+    fn thinking_is_seen_in_the_count_or_the_text() {
+        let response = |message: serde_json::Value, usage: serde_json::Value| -> ChatResponse {
+            serde_json::from_value(
+                serde_json::json!({"choices": [{"message": message}], "usage": usage}),
+            )
+            .unwrap()
+        };
+        let counted = |n| serde_json::json!({"completion_tokens_details": {"reasoning_tokens": n}});
+        let null = serde_json::Value::Null;
+        let thinking = serde_json::json!({"content": "1", "reasoning_content": "hm"});
+        let plain = serde_json::json!({"content": "1", "reasoning_content": null});
+        assert!(response(plain.clone(), counted(43)).thought());
+        assert!(response(thinking.clone(), null.clone()).thought());
+        assert!(!response(thinking, counted(0)).thought());
+        assert!(!response(plain, null).thought());
     }
 
     #[test]

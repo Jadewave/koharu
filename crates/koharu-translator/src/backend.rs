@@ -206,11 +206,15 @@ impl TranslationRequest {
         subset
     }
 
-    /// The request that translates the lines at `indices` again. It is text only: the lines are
-    /// numbered again from 0, which the numbers drawn on the pictures would no longer match.
-    /// The notes of the analysis are numbered again to match.
+    /// The request that translates the lines at `indices` again. When that is all of them it
+    /// keeps its pictures and notes. Otherwise the lines are numbered again from 0, which the numbers
+    /// drawn on the pictures would no longer match: it is text only, and the notes of the
+    /// analysis are numbered again to match.
     pub(crate) fn retry(&self, indices: &[usize]) -> Self {
         let mut retry = self.select(indices);
+        if indices.iter().copied().eq(0..self.segments.len()) {
+            return retry;
+        }
         retry.drop_images();
         retry.segment_pages.clear();
         retry.instructions = retry
@@ -411,6 +415,7 @@ mod tests {
             )
         );
         assert!(request.retry(&[0]).story.is_some());
+        assert!(request.retry(&[0, 1, 2]).image.is_some());
     }
 
     #[test]
