@@ -372,6 +372,7 @@
       "temperature": "Temperatura",
       "reasoning": "Raciocínio",
       "reasoningDescription": "Usa o raciocínio do modelo durante a tradução.",
+      "reasoningEffort": "Nível de raciocínio",
       "title": "Geração",
       "topK": "Top K",
       "topP": "Top P",

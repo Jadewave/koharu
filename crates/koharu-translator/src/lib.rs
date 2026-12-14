@@ -45,7 +45,7 @@ pub fn needs_translation(text: &str) -> bool {
     loop_guard::needs_translation(text)
 }
 pub use language::Language;
-pub use model::{GenerationConfig, Model, ModelSelection, Quantization};
+pub use model::{GenerationConfig, Model, ModelSelection, Quantization, ReasoningEffort};
 pub(crate) use model::{ModelGeneration, QuantizationDefinition, display_name};
 pub use provider::{Provider, ProviderConfig, ProvidersConfig};
 

@@ -343,6 +343,12 @@ export type Frame = {
 
 export type GeminiConfig = Record<string, never>;
 
+/**
+ *  How hard a DeepSeek model thinks when reasoning is on: the values of `reasoning_effort`
+ *  its API accepts.
+ */
+export type ReasoningEffort = "low" | "high" | "max";
+
 export type GenerationConfig = {
 	temperature?: number | null,
 	top_k?: number | null,
@@ -353,6 +359,8 @@ export type GenerationConfig = {
 	frequency_penalty?: number | null,
 	presence_penalty?: number | null,
 	reasoning?: boolean | null,
+	/** Used by DeepSeek models only; other models have reasoning on or off. */
+	reasoning_effort?: ReasoningEffort,
 	vision?: boolean | null,
 };
 

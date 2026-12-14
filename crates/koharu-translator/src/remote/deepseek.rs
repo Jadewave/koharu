@@ -85,6 +85,7 @@ pub(super) async fn translate(
         thinking: generation.reasoning.map(|enabled| ThinkingConfig {
             kind: if enabled { "enabled" } else { "disabled" },
         }),
+        reasoning_effort: effort(generation),
         response_format: ResponseFormat {
             kind: "json_object",
         },
@@ -148,6 +149,7 @@ pub(super) async fn chat_json(
         thinking: generation.reasoning.map(|enabled| ThinkingConfig {
             kind: if enabled { "enabled" } else { "disabled" },
         }),
+        reasoning_effort: effort(generation),
         response_format: ResponseFormat {
             kind: "json_object",
         },
@@ -170,12 +172,18 @@ pub(super) async fn chat_json(
         .context("DeepSeek returned no message content")?)
 }
 
+fn effort(generation: &GenerationConfig) -> Option<&'static str> {
+    (generation.reasoning == Some(true)).then(|| generation.reasoning_effort.as_str())
+}
+
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
     messages: [Message; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<ThinkingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     response_format: ResponseFormat,
@@ -266,6 +274,7 @@ mod tests {
                 },
             ],
             thinking: Some(ThinkingConfig { kind: "disabled" }),
+            reasoning_effort: None,
             max_tokens: Some(1024),
             response_format: ResponseFormat {
                 kind: "json_object",

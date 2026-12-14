@@ -372,6 +372,7 @@
       "temperature": "温度",
       "reasoning": "推論",
       "reasoningDescription": "翻訳時にモデルの推論を使用します。",
+      "reasoningEffort": "推論レベル",
       "title": "生成",
       "topK": "上位 K 件",
       "topP": "Top P",

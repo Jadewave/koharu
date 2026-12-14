@@ -25,6 +25,24 @@ const DEFAULT_BASE_URL: &str = "http://localhost:11434/v1";
 /// writes a single character of the answer.
 const DEFAULT_MAX_TOKENS: u32 = 16_384;
 
+/// The token limit of a DeepSeek model that thinks, when the settings give none: the thinking
+/// and the answer share it.
+const DEEPSEEK_THINKING_MAX_TOKENS: u32 = 32_768;
+
+fn is_deepseek(model: &str) -> bool {
+    model.to_lowercase().contains("deepseek")
+}
+
+/// Asks a DeepSeek model to think as its API documents it: `thinking.type` with
+/// `reasoning_effort`, in place of the chat template switch.
+fn ask_deepseek_to_think(body: &mut serde_json::Value, effort: &str) {
+    if let Some(object) = body.as_object_mut() {
+        object.remove("chat_template_kwargs");
+        object.insert("thinking".to_owned(), serde_json::json!({ "type": "enabled" }));
+        object.insert("reasoning_effort".to_owned(), effort.into());
+    }
+}
+
 /// Request fields that some OpenAI-compatible servers refuse, in the order they are dropped
 /// when the server rejects the request without naming the one it dislikes.
 const OPTIONAL_FIELDS: [&str; 5] = [
@@ -66,7 +84,7 @@ enum ThinkingOff {
 impl ThinkingOff {
     /// The ways to try for `model`, the likeliest first.
     fn ways(model: &str) -> [Self; 3] {
-        if model.to_lowercase().contains("deepseek") {
+        if is_deepseek(model) {
             [Self::Thinking, Self::Template, Self::Reasoning]
         } else {
             [Self::Template, Self::Thinking, Self::Reasoning]
@@ -255,7 +273,13 @@ pub(super) async fn chat_json(
         ],
         temperature: generation.temperature,
         top_p: generation.top_p,
-        max_tokens: Some(generation.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)),
+        max_tokens: Some(generation.max_tokens.unwrap_or(
+            if generation.reasoning == Some(true) && is_deepseek(model) {
+                DEEPSEEK_THINKING_MAX_TOKENS
+            } else {
+                DEFAULT_MAX_TOKENS
+            },
+        )),
         frequency_penalty: generation.frequency_penalty,
         presence_penalty: generation.presence_penalty,
         reasoning_effort: generation
@@ -286,7 +310,12 @@ pub(super) async fn chat_json(
         .and_then(|ways| ways.get(&key).copied())
         .unwrap_or(0);
     loop {
-        let mut sent = without_fields(&body, &dropped);
+        let mut whole = body.clone();
+        if generation.reasoning == Some(true) && is_deepseek(model) {
+            ask_deepseek_to_think(&mut whole, generation.reasoning_effort.as_str());
+        }
+        let asks_thinking = whole.get("thinking").is_some() && !dropped.contains(&"thinking");
+        let mut sent = without_fields(&whole, &dropped);
         if thinking_off {
             // With every way tried in vain, the likeliest one is sent.
             ways.get(way).unwrap_or(&ways[0]).apply(&mut sent);
@@ -309,6 +338,8 @@ pub(super) async fn chat_json(
                             && ways.get(way).is_some_and(|w| *w != ThinkingOff::Template);
                         if own_field && names_thinking(message) {
                             (Vec::new(), true)
+                        } else if asks_thinking && refuses_thinking_field(message) {
+                            (vec!["thinking"], false)
                         } else {
                             let more = rejected_fields(message, &dropped);
                             let next = own_field && more.is_empty() && !is_unrelated(message);
@@ -412,6 +443,14 @@ fn is_unrelated(message: &str) -> bool {
 fn names_thinking(message: &str) -> bool {
     let message = message.to_lowercase();
     message.contains("thinking") || message.contains("reasoning")
+}
+
+/// Whether the message is about the `thinking` field itself, not `enable_thinking`.
+fn refuses_thinking_field(message: &str) -> bool {
+    message
+        .to_lowercase()
+        .replace("enable_thinking", "")
+        .contains("thinking")
 }
 
 /// The optional fields a 400 or 422 answer is about. When it names none of them, the next
@@ -941,6 +980,21 @@ mod tests {
         let mut other = body.clone();
         ThinkingOff::ways("qwen3")[0].apply(&mut other);
         assert_eq!(other, body);
+    }
+
+    #[test]
+    fn deepseek_thinks_as_its_api_documents() {
+        let mut body = serde_json::json!({
+            "reasoning_effort": "medium",
+            "chat_template_kwargs": {"enable_thinking": true},
+        });
+        ask_deepseek_to_think(&mut body, "low");
+        assert_eq!(
+            body,
+            serde_json::json!({"thinking": {"type": "enabled"}, "reasoning_effort": "low"})
+        );
+        assert!(refuses_thinking_field("unknown field `thinking`"));
+        assert!(!refuses_thinking_field("enable_thinking is not supported"));
     }
 
     #[test]

@@ -7,7 +7,14 @@ import {
   PreferenceRow,
   PreferenceSection,
 } from '@/components/preferences/PreferenceFields'
-import type { GenerationConfig } from '@koharu/bridge/protocol'
+import type { GenerationConfig, ReasoningEffort } from '@koharu/bridge/protocol'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@koharu/ui/components/select'
 import { Switch } from '@koharu/ui/components/switch'
 
 export function GenerationPreferences({
@@ -93,7 +100,28 @@ export function GenerationPreferences({
         title={t('settings.generation.reasoning')}
         description={t('settings.generation.reasoningDescription')}
       >
-        <div className='flex h-8 items-center justify-end'>
+        <div className='flex h-8 items-center justify-end gap-2'>
+          {value.reasoning && (
+            <Select
+              value={value.reasoning_effort ?? 'low'}
+              onValueChange={(effort) => update({ reasoning_effort: effort as ReasoningEffort })}
+            >
+              <SelectTrigger
+                size='sm'
+                className='w-28'
+                aria-label={t('settings.generation.reasoningEffort')}
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {(['low', 'high', 'max'] as const).map((effort) => (
+                  <SelectItem key={effort} value={effort}>
+                    {t(`agent.reasoningLevels.${effort}`)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
           <Switch
             aria-label={t('settings.generation.enableReasoning')}
             checked={value.reasoning ?? false}

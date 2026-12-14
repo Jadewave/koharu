@@ -372,6 +372,7 @@
       "temperature": "온도",
       "reasoning": "추론",
       "reasoningDescription": "번역할 때 모델 추론을 사용합니다.",
+      "reasoningEffort": "추론 수준",
       "title": "생성",
       "topK": "상위 K개",
       "topP": "Top P",

@@ -372,6 +372,7 @@
       "temperature": "温度",
       "reasoning": "推理",
       "reasoningDescription": "翻译时使用模型推理。",
+      "reasoningEffort": "推理强度",
       "title": "生成",
       "topK": "前 K 项",
       "topP": "Top P",

@@ -372,6 +372,7 @@
       "temperature": "Температура",
       "reasoning": "Рассуждение",
       "reasoningDescription": "Использует рассуждение модели во время перевода.",
+      "reasoningEffort": "Уровень рассуждения",
       "title": "Генерация",
       "topK": "Топ K",
       "topP": "Top P",

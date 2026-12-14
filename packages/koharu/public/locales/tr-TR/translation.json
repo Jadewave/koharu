@@ -372,6 +372,7 @@
       "temperature": "Sıcaklık",
       "reasoning": "Akıl yürütme",
       "reasoningDescription": "Çeviri sırasında model akıl yürütmesini kullanır.",
+      "reasoningEffort": "Akıl yürütme düzeyi",
       "title": "Üretim",
       "topK": "İlk K",
       "topP": "Top P",

@@ -4,6 +4,27 @@ use specta::Type;
 
 use crate::Provider;
 
+/// How hard a DeepSeek model thinks when reasoning is on: the values of `reasoning_effort`
+/// its API accepts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    #[default]
+    Low,
+    High,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default)]
 pub struct GenerationConfig {
@@ -16,6 +37,8 @@ pub struct GenerationConfig {
     pub frequency_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
     pub reasoning: Option<bool>,
+    /// Used by DeepSeek models only; other models have reasoning on or off.
+    pub reasoning_effort: ReasoningEffort,
     pub vision: Option<bool>,
 }
 
@@ -31,6 +54,7 @@ impl Default for GenerationConfig {
             frequency_penalty: None,
             presence_penalty: None,
             reasoning: Some(false),
+            reasoning_effort: ReasoningEffort::Low,
             vision: Some(true),
         }
     }
