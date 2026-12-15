@@ -45,7 +45,7 @@ pub(super) async fn translate(
                 .flatten()
         })
         .context("Grok returned no output text")?;
-    Ok(prompt::translations("grok", &text, &request.segments)?)
+    Ok(prompt::read_answer("grok", &text, request)?)
 }
 
 /// Asks the model for a JSON answer: the analysis of the work. The schema is not strict: it
@@ -186,7 +186,7 @@ fn request_body<'a>(
                 kind: "json_schema",
                 name: "manga_translation",
                 strict: true,
-                schema: prompt::output_schema(request.segments.len()),
+                schema: prompt::schema_for(request),
             },
         },
     })

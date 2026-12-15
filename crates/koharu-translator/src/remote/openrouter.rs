@@ -70,7 +70,7 @@ pub(super) async fn translate(
             json_schema: JsonSchema {
                 name: "manga_translation",
                 strict: true,
-                schema: prompt::output_schema(request.segments.len()),
+                schema: prompt::schema_for(request),
             },
         },
         provider: ProviderPreferences {
@@ -93,11 +93,7 @@ pub(super) async fn translate(
         .message
         .content
         .context("OpenRouter returned no message content")?;
-    Ok(prompt::translations(
-        "openrouter",
-        &text,
-        &request.segments,
-    )?)
+    Ok(prompt::read_answer("openrouter", &text, request)?)
 }
 
 /// Asks the model for a JSON answer: the analysis of the work. The schema is not strict: it

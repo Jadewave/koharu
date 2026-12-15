@@ -5,7 +5,9 @@ use indoc::indoc;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 
+use crate::address_book;
 use crate::address_guide;
+use crate::backend::Written;
 use crate::{GlossaryEntry, Language, TranslationContext, TranslationRequest};
 
 pub(crate) fn prompts(request: &TranslationRequest) -> anyhow::Result<(String, String)> {
@@ -508,6 +510,7 @@ pub(crate) fn snippet(text: &str) -> String {
     output
 }
 
+#[cfg(test)]
 pub(crate) fn output_schema(expected: usize) -> Value {
     output_schema_with_summary(expected, false)
 }
@@ -566,6 +569,46 @@ pub(crate) fn output_schema_with_summary(expected: usize, summary: bool) -> Valu
         "required": root_required,
         "additionalProperties": false
     })
+}
+
+/// The schema a cloud model answers `request` with: the translations, then the summary of the
+/// work and the words of address when the request asks for them.
+pub(crate) fn schema_for(request: &TranslationRequest) -> Value {
+    let mut schema =
+        output_schema_with_summary(request.segments.len(), request.summarize.is_some());
+    if request.summarize.is_some() && request.lists_address {
+        schema["properties"]["address"] = address_book::schema();
+        if let Some(required) = schema["required"].as_array_mut() {
+            required.push(json!("address"));
+        }
+    }
+    schema
+}
+
+/// The translations of a cloud model's answer to `request`. The summary and the words of
+/// address it wrote beside them are kept in the request.
+pub(crate) fn read_answer(
+    provider: &str,
+    text: &str,
+    request: &TranslationRequest,
+) -> anyhow::Result<Vec<String>> {
+    let translated = translations(provider, text, &request.segments)?;
+    if request.summarize.is_some()
+        && let Some(answer) = crate::analysis::json_object(text)
+            .and_then(|object| serde_json::from_str::<Value>(object).ok())
+        && let Some(summary) = answer
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|summary| !summary.is_empty())
+        && let Ok(mut written) = request.written.lock()
+    {
+        *written = Some(Written {
+            summary: summary.to_owned(),
+            address: address_book::rows(&answer),
+        });
+    }
+    Ok(translated)
 }
 
 /// The `summary` a response holds, even when the response was cut off inside it. The summary
@@ -699,6 +742,13 @@ fn translation_rules(request: &TranslationRequest) -> String {
             target = request.target_language,
             aim = max_chars * 9 / 10,
         );
+        if request.lists_address {
+            let _ = write!(
+                prompt,
+                "\n\nWords of address:\nAfter `summary`, write `address`. {}",
+                address_book::request_text(request.target_language)
+            );
+        }
     }
     if request.has_drafts() {
         prompt.push_str("\n\nDrafts:\n- A `draft` is an earlier translation of its segment. It is a draft, not the answer: check it against the source, keep what is right and fix wrong meaning, names, words of address (the notes win) and unnatural wording.");
@@ -935,6 +985,27 @@ mod tests {
     fn empty_custom_instructions_are_ignored() {
         let request = TranslationRequest::new(["hello"], Language::English).with_instructions("  ");
         assert!(!translation_system_prompt(&request).contains("Additional instructions"));
+    }
+
+    #[test]
+    fn one_answer_holds_translations_summary_and_words_of_address() {
+        let mut request =
+            TranslationRequest::new(["a"], Language::Vietnamese).with_summary(1000);
+        request.lists_address = true;
+        let schema = schema_for(&request);
+        assert_eq!(schema["required"], json!(["translations", "summary", "address"]));
+        assert!(translation_system_prompt(&request).contains("write `address`"));
+
+        let answer = r#"{"translations":[{"id":0,"text":"A"}],"summary":"S","address":[{"speaker":"X","listener":"Y","self":"anh","you":"em","changed":false}]}"#;
+        assert_eq!(read_answer("test", answer, &request).unwrap(), ["A"]);
+        let written = request.written.lock().unwrap().take().unwrap();
+        assert_eq!(written.summary, "S");
+        assert_eq!(written.address.len(), 1);
+
+        let only = r#"{"translations":[{"id":0,"text":"A"}]}"#;
+        assert_eq!(read_answer("test", only, &request).unwrap(), ["A"]);
+        assert!(request.written.lock().unwrap().is_none());
+        assert!(request.retry(&[0]).summarize.is_some());
     }
 
     #[test]

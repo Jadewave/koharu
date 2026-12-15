@@ -1841,6 +1841,9 @@ impl Translator {
             memory.recent.clear();
             memory.recent_pages.clear();
         }
+        if restarted && let Ok(mut book) = self.address_book.lock() {
+            book.clear();
+        }
         // The pairs the translations locked in an earlier run are stale; the pairs of this
         // reading are what the translation is held to.
         if let Ok(mut book) = self.pairs.lock() {

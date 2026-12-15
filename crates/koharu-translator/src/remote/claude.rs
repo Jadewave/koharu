@@ -70,7 +70,7 @@ pub(super) async fn translate(
         output_config: OutputConfig {
             format: JsonOutputFormat {
                 kind: "json_schema",
-                schema: prompt::output_schema(request.segments.len()),
+                schema: prompt::schema_for(request),
             },
         },
     };
@@ -88,7 +88,7 @@ pub(super) async fn translate(
         .into_iter()
         .find_map(|block| (block.kind == "text").then_some(block.text).flatten())
         .context("Claude returned no text content")?;
-    Ok(prompt::translations("claude", &text, &request.segments)?)
+    Ok(prompt::read_answer("claude", &text, request)?)
 }
 
 /// Asks the model for a JSON answer: the analysis of the work. Its pictures are the lossless

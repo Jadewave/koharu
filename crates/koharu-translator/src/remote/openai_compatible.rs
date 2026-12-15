@@ -227,15 +227,11 @@ pub(super) async fn translate(
             user,
             images,
             schema_name: "manga_translation",
-            schema: prompt::output_schema(request.segments.len()),
+            schema: prompt::schema_for(request),
         },
     )
     .await?;
-    Ok(prompt::translations(
-        "openai-compatible",
-        &text,
-        &request.segments,
-    )?)
+    Ok(prompt::read_answer("openai-compatible", &text, request)?)
 }
 
 /// Sends `chat` to the server and returns the text of the answer, cleaned of the thinking and

@@ -23,6 +23,31 @@ pub struct ExpectedPair {
     pub yours: String,
 }
 
+/// What a model wrote about the work beside its translations.
+#[derive(Debug)]
+pub(crate) struct Written {
+    pub(crate) summary: String,
+    pub(crate) address: Vec<crate::address_book::AddressRow>,
+}
+
+/// Two requests are equal whatever a model wrote back into one of them.
+#[derive(Debug, Default)]
+pub(crate) struct WrittenSlot(std::sync::Mutex<Option<Written>>);
+
+impl PartialEq for WrittenSlot {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::ops::Deref for WrittenSlot {
+    type Target = std::sync::Mutex<Option<Written>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranslationRequest {
     pub segments: Vec<String>,
@@ -41,9 +66,13 @@ pub struct TranslationRequest {
     /// The longest side, in pixels, the page images are shrunk to before they are sent.
     pub image_side: u32,
     /// Asks the model to write, with the translations, the summary of the work so far (at most
-    /// this many characters), so that the pages are read once for both. Only the local model
-    /// does it; the others have the summary written by a request of its own.
+    /// this many characters), so that the pages are read once for both. When none comes back,
+    /// the summary is written by a request of its own.
     pub summarize: Option<usize>,
+    /// With the summary, asks for the words of address the pages use (cloud models).
+    pub(crate) lists_address: bool,
+    /// Where the summary and the words of address of a cloud model's answer are put.
+    pub(crate) written: Arc<WrittenSlot>,
     /// The model that reviews the words of address once the request is translated.
     pub review: Option<crate::ReviewSelection>,
     /// For each segment, the words its notes decided for it (`None` where the notes give none).
@@ -74,6 +103,8 @@ impl TranslationRequest {
             review: None,
             image_side: DEFAULT_IMAGE_SIDE,
             summarize: None,
+            lists_address: false,
+            written: Arc::default(),
             pairs: Vec::new(),
             drafts: Vec::new(),
         }
@@ -213,6 +244,7 @@ impl TranslationRequest {
     pub(crate) fn retry(&self, indices: &[usize]) -> Self {
         let mut retry = self.select(indices);
         if indices.iter().copied().eq(0..self.segments.len()) {
+            retry.summarize = self.summarize;
             return retry;
         }
         retry.drop_images();

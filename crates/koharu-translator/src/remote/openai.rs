@@ -118,7 +118,7 @@ pub(super) async fn translate(
             json_schema: JsonSchema {
                 name: "manga_translation",
                 strict: true,
-                schema: prompt::output_schema(request.segments.len()),
+                schema: prompt::schema_for(request),
             },
         },
     };
@@ -138,7 +138,7 @@ pub(super) async fn translate(
         .message
         .content
         .context("OpenAI returned no message content")?;
-    Ok(prompt::translations("openai", &text, &request.segments)?)
+    Ok(prompt::read_answer("openai", &text, request)?)
 }
 
 /// Asks the model for a JSON answer: the analysis of the work. The schema is not strict: it

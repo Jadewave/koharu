@@ -106,7 +106,7 @@ pub(super) async fn translate(
         .message
         .content
         .context("DeepSeek returned no message content")?;
-    Ok(prompt::translations("deepseek", &text, &request.segments)?)
+    Ok(prompt::read_answer("deepseek", &text, request)?)
 }
 
 /// Asks the model for a JSON answer: the analysis of the work. DeepSeek answers in JSON mode

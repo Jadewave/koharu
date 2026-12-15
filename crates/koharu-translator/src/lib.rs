@@ -1,6 +1,7 @@
 //! Translation through local and hosted providers.
 
 mod address;
+mod address_book;
 mod address_guide;
 mod analysis;
 mod backend;
@@ -286,6 +287,8 @@ pub struct Translator {
     glossary: Arc<std::sync::Mutex<Glossary>>,
     /// The pronoun pair of every direction (who speaks to whom) that the translations confirmed.
     pairs: Arc<std::sync::Mutex<address::PairBook>>,
+    /// Who addresses whom with which words, as the pages translated until now have it.
+    address_book: Arc<std::sync::Mutex<address_book::AddressBook>>,
     /// The story of the work as the analysis told it, for the model that translates every page.
     story: Arc<std::sync::Mutex<polish::Story>>,
     client: reqwest::Client,
@@ -323,6 +326,29 @@ impl Translator {
             .take()
     }
 
+    /// Keeps the summary and the words of address a cloud model wrote with its translations.
+    fn take_written(&self, request: &TranslationRequest) {
+        let written = request
+            .written
+            .lock()
+            .ok()
+            .and_then(|mut written| written.take());
+        let (Some(max_chars), Some(written)) = (request.summarize, written) else {
+            return;
+        };
+        if let Ok(mut book) = self.address_book.lock() {
+            book.merge(request.target_language, written.address);
+            if let Some(table) = book.lines(request.target_language) {
+                tracing::info!(%table, "words of address of the work");
+            }
+        }
+        *self
+            .story_update
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            Some(story::clip(&written.summary, max_chars));
+    }
+
     /// Sets the most tokens a page image may take for a local model that reads pictures: the
     /// higher it is, the sharper the pages are read and the more memory and time every request
     /// takes. A model already loaded with another value is loaded again at its next use.
@@ -355,6 +381,7 @@ impl Translator {
             memory: Arc::new(std::sync::Mutex::new(TranslationMemory::default())),
             glossary: Arc::new(std::sync::Mutex::new(Glossary::default())),
             pairs: Arc::new(std::sync::Mutex::new(address::PairBook::default())),
+            address_book: Arc::new(std::sync::Mutex::new(address_book::AddressBook::default())),
             story: Arc::new(std::sync::Mutex::new(polish::Story::default())),
             client: koharu_runtime::http_client()?,
             device,
@@ -455,10 +482,17 @@ impl Translator {
             Vec::new()
         };
 
+        request.lists_address = selection.provider != Provider::Local;
         if request.context.is_empty() {
             request.context = self.recall(request.target_language);
         }
-        if let Some(block) = self.glossary_block(request.target_language, &request.segments) {
+        let table = self
+            .address_book
+            .lock()
+            .ok()
+            .and_then(|book| book.block(request.target_language));
+        let glossary = self.glossary_block(request.target_language, &request.segments);
+        for block in [glossary, table].into_iter().flatten() {
             request.instructions = Some(
                 match request.instructions.as_deref().map(str::trim) {
                     Some(instructions) if !instructions.is_empty() => {
@@ -760,6 +794,9 @@ impl Translator {
         if restarted && let Ok(mut pairs) = self.pairs.lock() {
             pairs.clear();
         }
+        if restarted && let Ok(mut book) = self.address_book.lock() {
+            book.clear();
+        }
         if selection.provider != Provider::Local {
             return Ok(());
         }
@@ -932,6 +969,9 @@ impl Translator {
         }
         if let Ok(mut glossary) = self.glossary.lock() {
             glossary.entries.clear();
+        }
+        if let Ok(mut book) = self.address_book.lock() {
+            book.clear();
         }
         if let Ok(mut pairs) = self.pairs.lock() {
             pairs.clear();
@@ -1108,7 +1148,11 @@ impl Translator {
             Ok(translated)
         } else {
             let providers = self.providers.read()?.clone();
-            Ok(remote::translate(&self.client, &providers, selection, &generation, request).await?)
+            let translated =
+                remote::translate(&self.client, &providers, selection, &generation, request)
+                    .await?;
+            self.take_written(request);
+            Ok(translated)
         }
     }
 

@@ -83,7 +83,7 @@ pub(super) async fn translate(
 ) -> Result<Vec<String>> {
     let api_key = koharu_secrets::get("gemini")?.context("gemini API key is not configured")?;
     let (system, user) = prompt::prompts(request)?;
-    let schema = prompt::output_schema(request.segments.len());
+    let schema = prompt::schema_for(request);
     let mut url =
         Url::parse(&format!("{ROOT}/{model}:generateContent")).expect("Gemini API root is valid");
     url.query_pairs_mut()
@@ -107,7 +107,7 @@ pub(super) async fn translate(
         .and_then(|candidate| candidate.content.parts.into_iter().next())
         .context("Gemini returned no candidate content")?
         .text;
-    Ok(prompt::translations("gemini", &text, &request.segments)?)
+    Ok(prompt::read_answer("gemini", &text, request)?)
 }
 
 fn thinking_config(model: &str, reasoning: Option<bool>) -> Option<ThinkingConfig> {

@@ -425,12 +425,9 @@ impl Processor {
             request = request.with_instructions(instructions);
         }
         request = request.with_image_side(self.config.image_max_side);
-        // A local model that reads the pages writes the summary of the work in the same pass as
-        // the translations: the pages are read once.
-        if with_images
-            && self.config.context_summary_chars > 0
-            && self.config.model.provider == Provider::Local
-        {
+        // The model that reads the pages writes the summary of the work (and, in the cloud, the
+        // words of address) in the same pass as the translations, while it sees the pictures.
+        if with_images && self.config.context_summary_chars > 0 {
             request = request.with_summary(self.config.context_summary_chars);
         }
         self.translator.take_story_update();
