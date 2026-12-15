@@ -5,6 +5,7 @@ mod address_book;
 mod address_guide;
 mod analysis;
 mod backend;
+mod character_book;
 mod error;
 mod language;
 mod local;
@@ -289,6 +290,11 @@ pub struct Translator {
     pairs: Arc<std::sync::Mutex<address::PairBook>>,
     /// Who addresses whom with which words, as the pages translated until now have it.
     address_book: Arc<std::sync::Mutex<address_book::AddressBook>>,
+    /// The people of the work, with their portraits cut from the pages (cloud models that see
+    /// the pages).
+    character_book: Arc<std::sync::Mutex<character_book::CharacterBook>>,
+    /// Where the people of the last answer stand, until `keep_characters` cuts them out.
+    sightings: Arc<std::sync::Mutex<Vec<character_book::Sighting>>>,
     /// The story of the work as the analysis told it, for the model that translates every page.
     story: Arc<std::sync::Mutex<polish::Story>>,
     client: reqwest::Client,
@@ -326,6 +332,57 @@ impl Translator {
             .take()
     }
 
+    /// Writes a character id as the table of address shows it (`C2 (Maya)`).
+    fn label_fn(&self) -> impl Fn(&str) -> String + '_ {
+        move |id| {
+            self.character_book
+                .lock()
+                .map(|book| book.label(id))
+                .unwrap_or_else(|_| id.to_owned())
+        }
+    }
+
+    /// Cuts the people the last answer listed out of the original pages it was made from (in
+    /// the order of the page pictures of the request) and keeps them as portraits for the next
+    /// requests.
+    pub fn keep_characters(&self, pages: &[Arc<image::DynamicImage>]) {
+        let placed = self
+            .sightings
+            .lock()
+            .map(|mut sightings| std::mem::take(&mut *sightings))
+            .unwrap_or_default();
+        if placed.is_empty() || pages.is_empty() {
+            return;
+        }
+        let Ok(mut book) = self.character_book.lock() else {
+            return;
+        };
+        for sighting in placed {
+            let index = if pages.len() == 1 {
+                0
+            } else {
+                sighting.page.saturating_sub(1)
+            };
+            let Some(page) = pages.get(index) else {
+                continue;
+            };
+            match character_book::crop(page, &sighting.bounds) {
+                Some((portrait, area)) => book.set_portrait(&sighting.id, portrait, area),
+                None => tracing::debug!(id = %sighting.id, "no usable box for a character"),
+            }
+        }
+    }
+
+    /// Forgets the characters, e.g. when another run begins.
+    pub fn reset_characters(&self) {
+        if let Ok(mut book) = self.character_book.lock() {
+            book.clear();
+        }
+        if let Ok(mut sightings) = self.sightings.lock() {
+            sightings.clear();
+        }
+    }
+
     /// Keeps the summary and the words of address a cloud model wrote with its translations.
     fn take_written(&self, request: &TranslationRequest) {
         let written = request
@@ -333,12 +390,27 @@ impl Translator {
             .lock()
             .ok()
             .and_then(|mut written| written.take());
-        let (Some(max_chars), Some(written)) = (request.summarize, written) else {
+        let (Some(max_chars), Some(mut written)) = (request.summarize, written) else {
             return;
         };
+        if request.wants_characters() {
+            // The people of the pages get their ids, and the rows of address follow them.
+            if let Ok(mut characters) = self.character_book.lock() {
+                let (placed, renames) = characters.identify(std::mem::take(&mut written.characters));
+                written.address = character_book::remap_rows(
+                    &characters,
+                    &renames,
+                    std::mem::take(&mut written.address),
+                );
+                if let Ok(mut sightings) = self.sightings.lock() {
+                    *sightings = placed;
+                }
+            }
+        }
         if let Ok(mut book) = self.address_book.lock() {
             book.merge(request.target_language, written.address);
-            if let Some(table) = book.lines(request.target_language) {
+            let label = self.label_fn();
+            if let Some(table) = book.lines_with(request.target_language, &label) {
                 tracing::info!(%table, "words of address of the work");
             }
         }
@@ -382,6 +454,8 @@ impl Translator {
             glossary: Arc::new(std::sync::Mutex::new(Glossary::default())),
             pairs: Arc::new(std::sync::Mutex::new(address::PairBook::default())),
             address_book: Arc::new(std::sync::Mutex::new(address_book::AddressBook::default())),
+            character_book: Arc::new(std::sync::Mutex::new(character_book::CharacterBook::default())),
+            sightings: Arc::new(std::sync::Mutex::new(Vec::new())),
             story: Arc::new(std::sync::Mutex::new(polish::Story::default())),
             client: koharu_runtime::http_client()?,
             device,
@@ -477,7 +551,7 @@ impl Translator {
         let generation = generation.for_model(selection);
         // The review model may read the pages even when the translation model does not.
         let review_pictures = if request.review.is_some() {
-            request.images()
+            request.page_pictures()
         } else {
             Vec::new()
         };
@@ -486,11 +560,12 @@ impl Translator {
         if request.context.is_empty() {
             request.context = self.recall(request.target_language);
         }
+        let label = self.label_fn();
         let table = self
             .address_book
             .lock()
             .ok()
-            .and_then(|book| book.block(request.target_language));
+            .and_then(|book| book.block_with(request.target_language, &label));
         let glossary = self.glossary_block(request.target_language, &request.segments);
         for block in [glossary, table].into_iter().flatten() {
             request.instructions = Some(
@@ -507,6 +582,15 @@ impl Translator {
             request.prepare_image()?;
         } else {
             request.remove_image();
+        }
+        // A cloud model that sees the pages and writes the summary also lists the people on them,
+        // and is shown the portraits of the ones known so far.
+        request.lists_characters = request.lists_address;
+        request.characters = Vec::new();
+        if request.wants_characters()
+            && let Ok(book) = self.character_book.lock()
+        {
+            request.characters = book.known();
         }
 
         let expected = request.segments.len();
@@ -973,6 +1057,7 @@ impl Translator {
         if let Ok(mut book) = self.address_book.lock() {
             book.clear();
         }
+        self.reset_characters();
         if let Ok(mut pairs) = self.pairs.lock() {
             pairs.clear();
         }

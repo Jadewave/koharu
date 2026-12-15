@@ -7,11 +7,32 @@ use serde_json::{Value, json};
 
 use crate::address_book;
 use crate::address_guide;
+use crate::character_book;
 use crate::backend::Written;
 use crate::{GlossaryEntry, Language, TranslationContext, TranslationRequest};
 
 pub(crate) fn prompts(request: &TranslationRequest) -> anyhow::Result<(String, String)> {
+    // The portraits are attached after the pages: the number of each one in the attached images.
+    let mut attached = request.page_pictures().len();
+    let characters = if request.wants_characters() {
+        request
+            .characters
+            .iter()
+            .map(|character| TranslationInputCharacter {
+                id: &character.id,
+                name: &character.name,
+                look: &character.look,
+                portrait: character.portrait.as_ref().map(|_| {
+                    attached += 1;
+                    attached
+                }),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let input = TranslationInput {
+        characters,
         source_language: request.source_language,
         target_language: request.target_language,
         context: &request.context,
@@ -582,6 +603,12 @@ pub(crate) fn schema_for(request: &TranslationRequest) -> Value {
             required.push(json!("address"));
         }
     }
+    if request.wants_characters() {
+        schema["properties"]["characters"] = character_book::schema();
+        if let Some(required) = schema["required"].as_array_mut() {
+            required.push(json!("characters"));
+        }
+    }
     schema
 }
 
@@ -603,7 +630,13 @@ pub(crate) fn read_answer(
             .filter(|summary| !summary.is_empty())
         && let Ok(mut written) = request.written.lock()
     {
+        let characters = if request.wants_characters() {
+            character_book::sightings(&answer)
+        } else {
+            Vec::new()
+        };
         *written = Some(Written {
+            characters,
             summary: summary.to_owned(),
             address: address_book::rows(&answer),
         });
@@ -730,6 +763,13 @@ fn translation_rules(request: &TranslationRequest) -> String {
         } else {
             prompt.push_str("The attached original page image shows the segments.\n");
         }
+        let portraits = request.portraits().len();
+        if portraits > 0 {
+            let _ = write!(
+                prompt,
+                "The {portraits} images after the page images are portraits of known characters, not pages: `portrait` in the input's `characters` gives the number of each one among the attached images.\n"
+            );
+        }
         prompt.push_str("A number on a red outline is the id of the segment inside it: follow that balloon's tail to the speaker, but read the text from the input. Use the pictures for speaker, listener, gender, age, mood and unclear OCR. Translate only the supplied segments.");
     }
     if request.story.is_some() {
@@ -743,10 +783,21 @@ fn translation_rules(request: &TranslationRequest) -> String {
             aim = max_chars * 9 / 10,
         );
         if request.lists_address {
+            let text = if request.wants_characters() {
+                address_book::request_text_with_ids(request.target_language)
+            } else {
+                address_book::request_text(request.target_language)
+            };
             let _ = write!(
                 prompt,
-                "\n\nWords of address:\nAfter `summary`, write `address`. {}",
-                address_book::request_text(request.target_language)
+                "\n\nWords of address:\nAfter `summary`, write `address`. {text}"
+            );
+        }
+        if request.wants_characters() {
+            let _ = write!(
+                prompt,
+                "\n\nCharacters:\nAfter `address`, write `characters`. {}",
+                character_book::request_text()
             );
         }
     }
@@ -794,7 +845,20 @@ struct TranslationInput<'a> {
     /// The summary of the whole work translated before this request: context only.
     #[serde(skip_serializing_if = "Option::is_none")]
     story_so_far: Option<&'a str>,
+    /// The characters known so far, for the model to recognise on the pages.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    characters: Vec<TranslationInputCharacter<'a>>,
     segments: Vec<TranslationInputSegment<'a>>,
+}
+
+#[derive(Serialize)]
+struct TranslationInputCharacter<'a> {
+    id: &'a str,
+    name: &'a str,
+    look: &'a str,
+    /// The number of the attached image that is this character's portrait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    portrait: Option<usize>,
 }
 
 #[derive(Serialize)]

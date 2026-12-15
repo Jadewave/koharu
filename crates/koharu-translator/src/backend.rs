@@ -28,6 +28,8 @@ pub struct ExpectedPair {
 pub(crate) struct Written {
     pub(crate) summary: String,
     pub(crate) address: Vec<crate::address_book::AddressRow>,
+    /// The people the model saw on the pages (see `character_book`).
+    pub(crate) characters: Vec<crate::character_book::Sighting>,
 }
 
 /// Two requests are equal whatever a model wrote back into one of them.
@@ -71,6 +73,11 @@ pub struct TranslationRequest {
     pub summarize: Option<usize>,
     /// With the summary, asks for the words of address the pages use (cloud models).
     pub(crate) lists_address: bool,
+    /// With the words of address, asks for the people shown on the pages and where they stand,
+    /// and sends the portraits of the ones already known (cloud models that see the pages).
+    pub(crate) lists_characters: bool,
+    /// The characters known so far, with their portraits, listed in the request.
+    pub(crate) characters: Vec<crate::character_book::KnownCharacter>,
     /// Where the summary and the words of address of a cloud model's answer are put.
     pub(crate) written: Arc<WrittenSlot>,
     /// The model that reviews the words of address once the request is translated.
@@ -104,6 +111,8 @@ impl TranslationRequest {
             image_side: DEFAULT_IMAGE_SIDE,
             summarize: None,
             lists_address: false,
+            lists_characters: false,
+            characters: Vec::new(),
             written: Arc::default(),
             pairs: Vec::new(),
             drafts: Vec::new(),
@@ -194,12 +203,40 @@ impl TranslationRequest {
 
     /// The pictures sent with the request, in page order: one per page of a request of several
     /// pages, else the image of the page.
-    pub(crate) fn images(&self) -> Vec<Arc<DynamicImage>> {
+    pub(crate) fn page_pictures(&self) -> Vec<Arc<DynamicImage>> {
         if self.page_images.is_empty() {
             self.image.iter().cloned().collect()
         } else {
             self.page_images.clone()
         }
+    }
+
+    /// Whether the model is asked for the people on the pages: it needs the pages, the summary
+    /// and the words of address to ask for them with.
+    pub(crate) fn wants_characters(&self) -> bool {
+        self.lists_characters
+            && self.lists_address
+            && self.summarize.is_some()
+            && !self.page_pictures().is_empty()
+    }
+
+    /// The portraits that go with the pages, in the order of the characters that have one.
+    pub(crate) fn portraits(&self) -> Vec<Arc<DynamicImage>> {
+        if self.wants_characters() {
+            self.characters
+                .iter()
+                .filter_map(|character| character.portrait.clone())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Everything sent with the request: the pages, then the portraits of the characters.
+    pub(crate) fn images(&self) -> Vec<Arc<DynamicImage>> {
+        let mut images = self.page_pictures();
+        images.extend(self.portraits());
+        images
     }
 
     /// Whether the segments come with a first translation.

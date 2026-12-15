@@ -80,6 +80,16 @@ impl AddressBook {
 
     /// The rows as lines of text, `None` when there are none for `language`.
     pub(crate) fn lines(&self, language: Language) -> Option<String> {
+        self.lines_with(language, &|name| name.to_owned())
+    }
+
+    /// The same, with `label` writing each speaker and listener (a character id becomes its
+    /// id and name).
+    pub(crate) fn lines_with(
+        &self,
+        language: Language,
+        label: &dyn Fn(&str) -> String,
+    ) -> Option<String> {
         if self.language != Some(language) || self.rows.is_empty() {
             return None;
         }
@@ -93,8 +103,8 @@ impl AddressBook {
             };
             format!(
                 "- {} -> {}: self '{}', listener '{}'",
-                row.speaker,
-                row.listener,
+                label(&row.speaker),
+                label(&row.listener),
                 word(&row.me),
                 word(&row.you)
             )
@@ -104,7 +114,16 @@ impl AddressBook {
 
     /// The table as a block of the instructions of a translation request.
     pub(crate) fn block(&self, language: Language) -> Option<String> {
-        self.lines(language).map(|lines| {
+        self.block_with(language, &|name| name.to_owned())
+    }
+
+    /// The same, with `label` writing each speaker and listener.
+    pub(crate) fn block_with(
+        &self,
+        language: Language,
+        label: &dyn Fn(&str) -> String,
+    ) -> Option<String> {
+        self.lines_with(language, label).map(|lines| {
             format!(
                 "Address table (words already used in this work; `speaker -> listener`). Keep them in that direction, unless the other instructions or the glossary say otherwise or these pages clearly change the relationship:\n{lines}"
             )
@@ -136,6 +155,14 @@ pub(crate) fn schema() -> Value {
 pub(crate) fn request_text(language: Language) -> String {
     format!(
         "List in `address` the words of address these pages use, one entry per direction: `speaker`, `listener`, `self` (the speaker's {language} word for themselves) and `you` (their word for the listener), copied from the translations, empty when a line has none. Name each person exactly as the address table or the summary does, so that one person never gets two names. Leave out a direction when it is not clear who speaks to whom. When the translations use other words than the table, set `changed` to true only if the relationship or mood has really changed for good, not for a slip or a passing outburst."
+    )
+}
+
+/// What the model is asked to list in `address` when it also lists the characters: the people
+/// are named by their ids.
+pub(crate) fn request_text_with_ids(language: Language) -> String {
+    format!(
+        "List in `address` the words of address these pages use, one entry per direction: `speaker` and `listener` are character ids (a known id, or the temporary id you gave the person in `characters`), `self` (the speaker's {language} word for themselves) and `you` (their word for the listener), copied from the translations, empty when a line has none. Leave out a direction when it is not clear who speaks to whom. When the translations use other words than the table, set `changed` to true only if the relationship or mood has really changed for good, not for a slip or a passing outburst."
     )
 }
 

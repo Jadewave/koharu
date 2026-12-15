@@ -86,6 +86,7 @@ impl Processor {
         *self.story() = None;
         self.analysis().clear();
         self.translator.reset_token_usage();
+        self.translator.reset_characters();
         let Some(selection) = self.config.analysis.as_ref() else {
             return false;
         };
@@ -450,6 +451,10 @@ impl Processor {
             .translator
             .translate(&self.config.model, self.config.generation, request)
             .await?;
+        // The people the model listed are cut out of the original pages, for the next requests.
+        if with_images {
+            self.translator.keep_characters(&images);
+        }
         if translated.len() != expected {
             bail!(
                 "translator returned {} translations for {expected} segments",
