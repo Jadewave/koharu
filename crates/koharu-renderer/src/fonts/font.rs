@@ -369,6 +369,88 @@ fn visible(character: char) -> bool {
         && !CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(character)
 }
 
+/// What a face draws, for the font list: the scripts it covers, as ISO 15924 codes in lower
+/// case, and the languages it can set, as ISO 639 codes. A script is covered when the face draws
+/// nearly all of the letters below; Vietnamese needs every one of its marked letters.
+pub(super) fn coverage(file: &skrifa::FontRef<'_>) -> (Vec<&'static str>, Vec<&'static str>) {
+    const SCRIPTS: &[(&str, &str)] = &[
+        ("latn", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"),
+        ("cyrl", "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя"),
+        ("grek", "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρστυφχψω"),
+        ("thai", "กขคงจฉชซญดตถทธนบปผฝพฟภมยรลวศษสหอฮะัาิีึืุูเแโใไ่้๊๋"),
+        (
+            "hira",
+            "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん",
+        ),
+        (
+            "kana",
+            "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン",
+        ),
+        ("hani", "日本語中文字漢国人大小山川水火木金土"),
+        ("hang", "가나다라마바사아자차카타파하한글"),
+        ("arab", "ابتثجحخدذرزسشصضطظعغفقكلمنهوي"),
+        ("hebr", "אבגדהוזחטיכלמנסעפצקרשת"),
+        ("deva", "अआइईउऊएऐओऔकखगघचछजझटठडढणतथदधनपफबभमयरलवशषसह"),
+    ];
+    const VIETNAMESE: &str = "ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ";
+
+    let charmap = file.charmap();
+    let draws = |character: char| {
+        charmap
+            .map(character)
+            .is_some_and(|glyph| glyph != GlyphId::NOTDEF)
+    };
+    let share = |text: &str| {
+        let (total, drawn) = text
+            .chars()
+            .fold((0usize, 0usize), |(total, drawn), character| {
+                (total + 1, drawn + usize::from(draws(character)))
+            });
+        drawn as f32 / total.max(1) as f32
+    };
+    let scripts: Vec<&'static str> = SCRIPTS
+        .iter()
+        .filter(|(_, sample)| share(sample) >= 0.95)
+        .map(|(script, _)| *script)
+        .collect();
+    let has = |script: &str| scripts.iter().any(|known| *known == script);
+    let mut languages = Vec::new();
+    if has("latn") {
+        languages.push("en");
+        if VIETNAMESE.chars().all(|character| draws(character)) {
+            languages.push("vi");
+        }
+    }
+    if has("thai") {
+        languages.push("th");
+    }
+    if has("hira") && has("kana") && has("hani") {
+        languages.push("ja");
+    }
+    if has("hani") {
+        languages.push("zh");
+    }
+    if has("hang") {
+        languages.push("ko");
+    }
+    if has("cyrl") {
+        languages.push("ru");
+    }
+    if has("grek") {
+        languages.push("el");
+    }
+    if has("arab") {
+        languages.push("ar");
+    }
+    if has("hebr") {
+        languages.push("he");
+    }
+    if has("deva") {
+        languages.push("hi");
+    }
+    (scripts, languages)
+}
+
 /// The PostScript name of the face `file` holds, when it has one.
 pub(super) fn post_script_name(file: &skrifa::FontRef<'_>) -> Option<String> {
     file.localized_strings(StringId::POSTSCRIPT_NAME)

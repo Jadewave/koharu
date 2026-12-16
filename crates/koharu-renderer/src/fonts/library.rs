@@ -23,7 +23,11 @@ use crate::types::{
 };
 
 /// The library every thread clones.
-static SHARED: LazyLock<Mutex<Library>> = LazyLock::new(|| Mutex::new(Library::new()));
+static SHARED: LazyLock<Mutex<Library>> = LazyLock::new(|| {
+    let mut library = Library::new();
+    library.register_user_fonts();
+    Mutex::new(library)
+});
 
 /// The installed families by normalized name, as the system had them when
 /// the library was made, before any catalog face joined it.
@@ -240,6 +244,69 @@ impl Library {
         .with_context(|| format!("no font found for family {family:?}"))
     }
 
+    /// Adds the fonts in the user's font folder: `KOHARU_FONTS_DIR`, else a `fonts` folder next to
+    /// the program, else one in the working directory. Every .ttf, .otf, .ttc and .otc in it and
+    /// its sub-folders joins the installed fonts, under the names they carry.
+    pub(super) fn register_user_fonts(&mut self) {
+        let mut folders = Vec::new();
+        if let Some(folder) = std::env::var_os("KOHARU_FONTS_DIR") {
+            folders.push(std::path::PathBuf::from(folder));
+        } else {
+            if let Some(folder) = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|parent| parent.join("fonts")))
+            {
+                folders.push(folder);
+            }
+            folders.push(std::path::PathBuf::from("fonts"));
+        }
+        let mut loaded = 0usize;
+        let mut pending = folders;
+        let mut visited = HashSet::new();
+        while let Some(folder) = pending.pop() {
+            if !visited.insert(folder.clone()) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                let supported = path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        ["ttf", "otf", "ttc", "otc"]
+                            .iter()
+                            .any(|known| extension.eq_ignore_ascii_case(known))
+                    });
+                if !supported {
+                    continue;
+                }
+                match std::fs::read(&path) {
+                    Ok(data) => {
+                        let registered = self.collection.register_fonts(Blob::from(data), None);
+                        if registered.is_empty() {
+                            tracing::warn!(path = %path.display(), "the font file holds no usable faces");
+                        } else {
+                            loaded += 1;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %path.display(), "the font file didn't read: {error}");
+                    }
+                }
+            }
+        }
+        if loaded > 0 {
+            tracing::info!(loaded, "fonts added from the font folder");
+        }
+    }
+
     /// Adds the faces `data` holds as `family`, the catalog's name for them:
     /// CJK fonts often carry a different, localized one.
     pub(super) fn register(&mut self, data: Vec<u8>, family: &str) -> Result<()> {
@@ -295,6 +362,18 @@ impl Library {
                         FontStyle::Oblique(_) => PublicStyle::Oblique,
                     },
                 });
+                // What the face draws, so that the list can say which languages it sets.
+                let (scripts, languages) = font::coverage(&file);
+                for script in scripts {
+                    if !family.metadata.scripts.iter().any(|known| known == script) {
+                        family.metadata.scripts.push(script.to_owned());
+                    }
+                }
+                for language in languages {
+                    if !family.metadata.languages.iter().any(|known| known == language) {
+                        family.metadata.languages.push(language.to_owned());
+                    }
+                }
             }
             if !family.faces.is_empty() {
                 families.push(family);

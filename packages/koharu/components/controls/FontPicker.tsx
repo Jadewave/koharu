@@ -35,17 +35,72 @@ import { Separator } from '@koharu/ui/components/separator'
 import { cn } from '@koharu/ui/lib/utils'
 
 const rowHeight = 38
+const headerHeight = 22
 const listHeight = 248
 const allFonts = '__all_fonts__'
 
 type Filters = {
   source: '' | FontSource
+  language: string
   script: string
   category: string
   useCase: string
 }
 
-const emptyFilters: Filters = { source: '', script: '', category: '', useCase: '' }
+const emptyFilters: Filters = { source: '', language: '', script: '', category: '', useCase: '' }
+
+type LanguageCode = 'vi' | 'en' | 'th' | 'ja' | 'zh' | 'ko' | 'ru' | 'el' | 'ar' | 'he' | 'hi'
+type Group = LanguageCode | 'other'
+
+// The languages the list tells apart, in the order its groups come.
+const languageList: { code: LanguageCode; label: string; group: string }[] = [
+  { code: 'vi', label: 'Vietnamese', group: 'Vietnamese (full diacritics) + Latin' },
+  { code: 'en', label: 'English / Latin', group: 'Latin (Vietnamese not confirmed)' },
+  { code: 'th', label: 'Thai', group: 'Thai' },
+  { code: 'ja', label: 'Japanese', group: 'Japanese' },
+  { code: 'zh', label: 'Chinese', group: 'Chinese' },
+  { code: 'ko', label: 'Korean', group: 'Korean' },
+  { code: 'ru', label: 'Russian / Cyrillic', group: 'Cyrillic' },
+  { code: 'el', label: 'Greek', group: 'Greek' },
+  { code: 'ar', label: 'Arabic', group: 'Arabic' },
+  { code: 'he', label: 'Hebrew', group: 'Hebrew' },
+  { code: 'hi', label: 'Hindi / Devanagari', group: 'Devanagari' },
+]
+const languageOrder = new Map<string, number>(
+  languageList.map((item, index): [string, number] => [item.code, index]),
+)
+const languageNames: Record<string, LanguageCode> = {
+  vietnamese: 'vi',
+  english: 'en',
+  thai: 'th',
+  japanese: 'ja',
+  chinese: 'zh',
+  korean: 'ko',
+  russian: 'ru',
+  greek: 'el',
+  arabic: 'ar',
+  hebrew: 'he',
+  hindi: 'hi',
+}
+const scriptLanguages: Record<string, LanguageCode[]> = {
+  latn: ['en'],
+  cyrl: ['ru'],
+  grek: ['el'],
+  thai: ['th'],
+  hira: ['ja'],
+  kana: ['ja'],
+  hani: ['zh'],
+  hang: ['ko'],
+  arab: ['ar'],
+  hebr: ['he'],
+  deva: ['hi'],
+}
+
+type FontEntry = { family: FontFamily; group: Group; languages: LanguageCode[] }
+
+type Row =
+  | { kind: 'header'; key: string; group: Group; count: number }
+  | { kind: 'font'; key: string; entry: FontEntry }
 
 export function FontPicker({
   value,
@@ -69,28 +124,37 @@ export function FontPicker({
   const [query, setQuery] = useState('')
   const [filters, setFilters] = useState<Filters>(emptyFilters)
   const input = useRef<HTMLInputElement>(null)
-  const orderedFamilies = useMemo(
+  const entries = useMemo<FontEntry[]>(
     () =>
-      [...families].sort(
-        (left, right) =>
-          scriptRank(left) - scriptRank(right) ||
-          left.name.localeCompare(right.name, undefined, {
-            numeric: true,
-            sensitivity: 'base',
-          }),
-      ),
+      families
+        .map((family) => ({
+          family,
+          group: languageGroup(family),
+          languages: fontLanguages(family),
+        }))
+        .sort(
+          (left, right) =>
+            groupRank(left.group) - groupRank(right.group) ||
+            left.family.name.localeCompare(right.family.name, undefined, {
+              numeric: true,
+              sensitivity: 'base',
+            }),
+        ),
     [families],
   )
-  const facets = useMemo(() => fontFacets(orderedFamilies), [orderedFamilies])
+  const orderedFamilies = useMemo(() => entries.map((entry) => entry.family), [entries])
+  const facets = useMemo(() => fontFacets(entries), [entries])
   const results = useMemo(() => {
     const normalized = normalizeFontName(query)
-    return orderedFamilies.filter((family) => {
+    return entries.filter(({ family, languages }) => {
       const matchesQuery =
         !normalized ||
         [family.name, ...family.faces.map((face) => face.postscript_name)].some((name) =>
           normalizeFontName(name).includes(normalized),
         )
       const matchesSource = !filters.source || family.sources.includes(filters.source)
+      const matchesLanguage =
+        !filters.language || languages.includes(filters.language as LanguageCode)
       const matchesScript =
         !filters.script ||
         family.metadata.primary_script === filters.script ||
@@ -100,9 +164,16 @@ export function FontPicker({
         !filters.useCase ||
         family.metadata.classifications.includes(filters.useCase) ||
         family.metadata.use_cases.includes(filters.useCase)
-      return matchesQuery && matchesSource && matchesScript && matchesCategory && matchesUse
+      return (
+        matchesQuery &&
+        matchesSource &&
+        matchesLanguage &&
+        matchesScript &&
+        matchesCategory &&
+        matchesUse
+      )
     })
-  }, [filters, orderedFamilies, query])
+  }, [filters, entries, query])
   const selectedFamily = useMemo(
     () =>
       orderedFamilies.find((family) => normalizeFontName(family.name) === normalizeFontName(value)),
@@ -185,8 +256,8 @@ export function FontPicker({
         <Separator />
         {open && (
           <FontList
-            key={`${query}:${filters.source}:${filters.script}:${filters.category}:${filters.useCase}`}
-            families={results}
+            key={`${query}:${filters.source}:${filters.language}:${filters.script}:${filters.category}:${filters.useCase}`}
+            entries={results}
             value={value}
             onSelect={(family) => {
               onChange(family)
@@ -242,6 +313,14 @@ function FontFilterMenu({
           onChange={(source) => onChange({ ...filters, source: source as Filters['source'] })}
         />
         <FilterSubmenu
+          label={t('fontPicker.language', { defaultValue: 'Language' })}
+          allLabel={t('fontPicker.allLanguages', { defaultValue: 'All languages' })}
+          kind='language'
+          value={filters.language}
+          options={facets.languages}
+          onChange={(language) => onChange({ ...filters, language })}
+        />
+        <FilterSubmenu
           label={t('fontPicker.script')}
           allLabel={t('fontPicker.allScripts')}
           kind='script'
@@ -288,7 +367,7 @@ function FilterSubmenu({
 }: {
   label: string
   allLabel: string
-  kind: 'source' | 'script' | 'metadata'
+  kind: 'source' | 'language' | 'script' | 'metadata'
   value: string
   options: string[]
   onChange: (value: string) => void
@@ -340,29 +419,54 @@ function FontResultSummary({
 }
 
 function FontList({
-  families,
+  entries,
   value,
   onSelect,
 }: {
-  families: FontFamily[]
+  entries: FontEntry[]
   value: string
   onSelect: (family: string) => void
 }) {
   const { t } = useTranslation()
   const list = useRef<HTMLDivElement>(null)
-  const selectedIndex = families.findIndex(
-    (family) => normalizeFontName(family.name) === normalizeFontName(value),
+  // The fonts, each language's under a heading that says which language and how many.
+  const rows = useMemo<Row[]>(() => {
+    const counts = new Map<Group, number>()
+    for (const entry of entries) counts.set(entry.group, (counts.get(entry.group) ?? 0) + 1)
+    const built: Row[] = []
+    let current: Group | null = null
+    for (const entry of entries) {
+      if (entry.group !== current) {
+        current = entry.group
+        built.push({
+          kind: 'header',
+          key: `header:${current}`,
+          group: current,
+          count: counts.get(current) ?? 0,
+        })
+      }
+      built.push({
+        kind: 'font',
+        key: normalizeFontName(entry.family.name),
+        entry,
+      })
+    }
+    return built
+  }, [entries])
+  const sizeOf = (row: Row | undefined) => (row?.kind === 'header' ? headerHeight : rowHeight)
+  const totalHeight = rows.reduce((sum, row) => sum + sizeOf(row), 0)
+  const selectedIndex = rows.findIndex(
+    (row) => row.kind === 'font' && normalizeFontName(row.entry.family.name) === normalizeFontName(value),
   )
+  const selectedOffset = rows.slice(0, Math.max(0, selectedIndex)).reduce((sum, row) => sum + sizeOf(row), 0)
   const virtualizer = useVirtualizer({
-    count: families.length,
+    count: rows.length,
     getScrollElement: () => list.current,
-    getItemKey: (index) => normalizeFontName(families[index]?.name ?? String(index)),
-    estimateSize: () => rowHeight,
+    getItemKey: (index) => rows[index]?.key ?? String(index),
+    estimateSize: (index) => sizeOf(rows[index]),
     overscan: 6,
-    initialOffset: Math.max(
-      0,
-      selectedIndex * rowHeight - Math.floor((listHeight / rowHeight - 1) / 2) * rowHeight,
-    ),
+    initialOffset:
+      selectedIndex < 0 ? 0 : Math.max(0, selectedOffset - Math.floor((listHeight - rowHeight) / 2)),
     initialRect: { width: 240, height: listHeight },
     observeElementRect: (instance, callback) =>
       observeElementRect(instance, (rect) =>
@@ -379,21 +483,36 @@ function FontList({
       viewportClassName='overflow-x-hidden'
       style={{
         height:
-          families.length === 0
+          entries.length === 0
             ? rowHeight * 2
-            : Math.min(listHeight, Math.max(rowHeight, families.length * rowHeight)),
+            : Math.min(listHeight, Math.max(rowHeight, totalHeight)),
       }}
     >
       <div className='relative' style={{ height: virtualizer.getTotalSize() }}>
         {virtualizer.getVirtualItems().map((virtualRow) => {
-          const family = families[virtualRow.index]
-          if (!family) return null
+          const row = rows[virtualRow.index]
+          if (!row) return null
+          if (row.kind === 'header') {
+            return (
+              <div
+                key={virtualRow.key}
+                role='presentation'
+                className='absolute inset-x-0 top-0 flex items-center justify-between border-y bg-muted/60 px-2 text-[9px] font-medium text-muted-foreground'
+                style={{ height: headerHeight, transform: `translateY(${virtualRow.start}px)` }}
+              >
+                <span className='truncate'>{groupLabel(row.group, t)}</span>
+                <span className='shrink-0'>{row.count}</span>
+              </div>
+            )
+          }
+          const { family, languages } = row.entry
           const selected = normalizeFontName(family.name) === normalizeFontName(value)
           const source = t(
             family.sources.includes('bundled')
               ? 'fontPicker.sources.bundled'
               : 'fontPicker.sources.system',
           )
+          const supports = languages.slice(0, 6).map((code) => code.toUpperCase()).join(' · ')
           return (
             <button
               key={virtualRow.key}
@@ -412,14 +531,16 @@ function FontList({
                 <FontPreviewLabel family={family} className='h-4.5 w-full min-w-0' />
                 <div className='flex min-w-0 items-center justify-between gap-2 text-[8px] leading-none text-muted-foreground'>
                   <span className='min-w-0 truncate'>{family.name}</span>
-                  <span className='shrink-0'>{source}</span>
+                  <span className='shrink-0'>
+                    {supports ? `${supports} · ${source}` : source}
+                  </span>
                 </div>
               </div>
             </button>
           )
         })}
       </div>
-      {families.length === 0 && (
+      {entries.length === 0 && (
         <Empty role='status' className='absolute inset-1 rounded-md p-2'>
           <EmptyTitle className='text-[11px] text-muted-foreground'>
             {t('fontPicker.noResults')}
@@ -456,9 +577,13 @@ function FontPreviewLabel({ family, className }: { family: FontFamily; className
   )
 }
 
-function fontFacets(families: FontFamily[]) {
+function fontFacets(entries: FontEntry[]) {
+  const families = entries.map((entry) => entry.family)
   return {
     sources: unique(families.flatMap((family) => family.sources)),
+    languages: languageList
+      .filter((item) => entries.some((entry) => entry.languages.includes(item.code)))
+      .map((item) => item.code as string),
     scripts: unique(
       families.flatMap((family) => [
         ...(family.metadata.primary_script ? [family.metadata.primary_script] : []),
@@ -493,7 +618,15 @@ function formatMetadata(value: string): string {
     .replace(/\b\w/g, (letter) => letter.toUpperCase())
 }
 
-function formatFacet(kind: 'source' | 'script' | 'metadata', value: string, t: TFunction): string {
+function formatFacet(
+  kind: 'source' | 'language' | 'script' | 'metadata',
+  value: string,
+  t: TFunction,
+): string {
+  if (kind === 'language') {
+    const fallback = languageList.find((item) => item.code === value)?.label ?? value
+    return t(`fontPicker.languages.${value}`, { defaultValue: fallback })
+  }
   if (kind === 'script') {
     return t(`fontPicker.scripts.${value.toLowerCase()}`, { defaultValue: formatMetadata(value) })
   }
@@ -507,37 +640,54 @@ function normalizeFontName(value: string): string {
   return value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
 }
 
-function scriptRank(family: FontFamily): number {
-  const script = family.metadata.primary_script
-  if (script === 'latn') return 0
-  if (script === 'cyrl') return 1
-  if (script === 'hani' || script === 'hira' || script === 'kana') return 2
-  if (script === 'hang') return 3
-  if (script === 'arab') return 4
-  if (script === 'hebr') return 5
-  if (['deva', 'beng', 'guru', 'gujr', 'taml', 'telu', 'knda', 'mlym'].includes(script ?? '')) {
-    return 6
+/** The languages a family sets, from the scripts and languages its metadata lists. */
+function fontLanguages(family: FontFamily): LanguageCode[] {
+  const found = new Set<LanguageCode>()
+  const scripts = [
+    ...(family.metadata.primary_script ? [family.metadata.primary_script] : []),
+    ...family.metadata.scripts,
+  ]
+  for (const script of scripts) {
+    for (const code of scriptLanguages[script.toLowerCase()] ?? []) found.add(code)
   }
-  if (script === 'thai') return 7
-  return fontNameScript(family.name)
+  for (const language of family.metadata.languages) {
+    const token = language.toLowerCase().split(/[-_\s]/)[0] ?? ''
+    const code = languageNames[token] ?? (languageOrder.has(token) ? (token as LanguageCode) : null)
+    if (code) found.add(code)
+  }
+  return [...found].sort((left, right) => (languageOrder.get(left) ?? 99) - (languageOrder.get(right) ?? 99))
 }
 
-function fontNameScript(name: string): number {
+/** The one group a family is listed under: the language it is made for, rather than every one it covers. */
+function languageGroup(family: FontFamily): Group {
+  const languages = fontLanguages(family)
+  const has = (code: LanguageCode) => languages.includes(code)
+  for (const code of ['th', 'ja', 'ko', 'zh', 'hi'] as const) if (has(code)) return code
+  if (has('en')) return has('vi') ? 'vi' : 'en'
+  for (const code of ['ru', 'el', 'ar', 'he'] as const) if (has(code)) return code
+  return nameGroup(family.name)
+}
+
+function groupRank(group: Group): number {
+  return group === 'other' ? 99 : (languageOrder.get(group) ?? 99)
+}
+
+function groupLabel(group: Group, t: TFunction): string {
+  if (group === 'other') return t('fontPicker.groups.other', { defaultValue: 'Other / unknown' })
+  const item = languageList.find((entry) => entry.code === group)
+  return t(`fontPicker.groups.${group}`, { defaultValue: item?.group ?? group })
+}
+
+function nameGroup(name: string): Group {
   for (const character of name) {
-    if (/\p{Script=Latin}/u.test(character)) return 0
-    if (/\p{Script=Cyrillic}/u.test(character)) return 1
-    if (/\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}/u.test(character)) return 2
-    if (/\p{Script=Hangul}/u.test(character)) return 3
-    if (/\p{Script=Arabic}/u.test(character)) return 4
-    if (/\p{Script=Hebrew}/u.test(character)) return 5
-    if (
-      /\p{Script=Devanagari}|\p{Script=Bengali}|\p{Script=Gurmukhi}|\p{Script=Gujarati}|\p{Script=Tamil}|\p{Script=Telugu}|\p{Script=Kannada}|\p{Script=Malayalam}/u.test(
-        character,
-      )
-    ) {
-      return 6
-    }
-    if (/\p{Script=Thai}/u.test(character)) return 7
+    if (/\p{Script=Thai}/u.test(character)) return 'th'
+    if (/\p{Script=Hiragana}|\p{Script=Katakana}/u.test(character)) return 'ja'
+    if (/\p{Script=Han}/u.test(character)) return 'zh'
+    if (/\p{Script=Hangul}/u.test(character)) return 'ko'
+    if (/\p{Script=Cyrillic}/u.test(character)) return 'ru'
+    if (/\p{Script=Arabic}/u.test(character)) return 'ar'
+    if (/\p{Script=Hebrew}/u.test(character)) return 'he'
+    if (/\p{Script=Devanagari}/u.test(character)) return 'hi'
   }
-  return 8
+  return 'other'
 }
