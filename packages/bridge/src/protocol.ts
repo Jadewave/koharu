@@ -504,7 +504,7 @@ export type ModelSelection = {
 	reasoning?: boolean,
 };
 
-export type OcrModel = { model: "paddleocr-vl-1.6" } | { model: "manga-ocr" } | { model: "manga-ocr-ar" } | { model: "baberu-ocr" } | { model: "hayai-ocr" } | { model: "hayai-ocr-v2.7" } | { model: "pp-ocrv6-manga" };
+export type OcrModel = { model: "paddleocr-vl-1.6" } | { model: "manga-ocr" } | { model: "manga-ocr-ar" } | { model: "baberu-ocr" } | { model: "hayai-ocr" } | { model: "hayai-ocr-v2.7" } | { model: "pp-ocrv6-manga" } | { model: "vietocr-handwriting" };
 
 export type OpenAiCompatibleConfig = {
 	/**

@@ -81,6 +81,8 @@ enum OcrChoice {
     HayaiOcrV27,
     #[value(name = "pp-ocrv6-manga")]
     PpOcrV6Manga,
+    #[value(name = "vietocr-handwriting")]
+    VietOcrHandwriting,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -113,6 +115,7 @@ impl Arguments {
                 OcrChoice::HayaiOcr => OcrModel::HayaiOcr,
                 OcrChoice::HayaiOcrV27 => OcrModel::HayaiOcrV27,
                 OcrChoice::PpOcrV6Manga => OcrModel::PpOcrV6Manga,
+                OcrChoice::VietOcrHandwriting => OcrModel::VietOcrHandwriting,
             },
             translation: TranslationConfig {
                 model: ModelSelection {

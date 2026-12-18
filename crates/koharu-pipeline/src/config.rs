@@ -70,6 +70,7 @@ impl Serialize for PipelineConfig {
             OcrModel::HayaiOcr => "hayai-ocr",
             OcrModel::HayaiOcrV27 => "hayai-ocr-v2.7",
             OcrModel::PpOcrV6Manga => "pp-ocrv6-manga",
+            OcrModel::VietOcrHandwriting => "vietocr-handwriting",
         };
         let inpainting = match &self.inpainting {
             InpaintingModel::LaMa {} => "lama",
@@ -149,6 +150,7 @@ impl<'de> Deserialize<'de> for PipelineConfig {
             "hayai-ocr" => OcrModel::HayaiOcr,
             "hayai-ocr-v2.7" => OcrModel::HayaiOcrV27,
             "pp-ocrv6-manga" => OcrModel::PpOcrV6Manga,
+            "vietocr-handwriting" => OcrModel::VietOcrHandwriting,
             model => {
                 return Err(serde::de::Error::custom(format!(
                     "unsupported OCR model {model}"
@@ -304,6 +306,7 @@ impl PipelineConfig {
                 | OcrModel::HayaiOcr
                 | OcrModel::HayaiOcrV27
                 | OcrModel::PpOcrV6Manga
+                | OcrModel::VietOcrHandwriting
         ) {
             bail!("unsupported OCR model")
         }
@@ -350,6 +353,8 @@ pub enum OcrModel {
     HayaiOcrV27,
     #[serde(rename = "pp-ocrv6-manga")]
     PpOcrV6Manga,
+    #[serde(rename = "vietocr-handwriting")]
+    VietOcrHandwriting,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -425,6 +430,20 @@ mod tests {
         .unwrap();
 
         assert!(matches!(config.ocr, OcrModel::PpOcrV6Manga));
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn parses_the_vietocr_handwriting_recognizer() {
+        let config: PipelineConfig = toml::from_str(
+            r#"
+                [ocr]
+                model = "vietocr-handwriting"
+            "#,
+        )
+        .unwrap();
+
+        assert!(matches!(config.ocr, OcrModel::VietOcrHandwriting));
         assert!(config.validate().is_ok());
     }
 

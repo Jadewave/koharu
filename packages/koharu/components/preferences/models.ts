@@ -12,7 +12,7 @@ export type ModelName = PipelineModel['model']
 
 export const modelOptions = {
   detection: ['koharu-layout-highres', 'koharu-layout-rfdetr-seg-2xl'],
-  ocr: ['paddleocr-vl-1.6', 'manga-ocr', 'manga-ocr-ar', 'baberu-ocr', 'hayai-ocr', 'hayai-ocr-v2.7', 'pp-ocrv6-manga'],
+  ocr: ['paddleocr-vl-1.6', 'manga-ocr', 'manga-ocr-ar', 'baberu-ocr', 'hayai-ocr', 'hayai-ocr-v2.7', 'pp-ocrv6-manga', 'vietocr-handwriting'],
   inpainting: ['lama', 'aot-inpainting', 'flux2-klein', 'rorem-mixed'],
 } satisfies Record<ModelStage, ModelName[]>
 
@@ -26,6 +26,7 @@ export const modelNames: Record<ModelName, string> = {
   'hayai-ocr-v2.7': 'Hayai OCR v2.7',
   'hayai-ocr': 'Hayai OCR',
   'pp-ocrv6-manga': 'PP-OCRv6 Manga',
+  'vietocr-handwriting': 'VietOCR Handwriting',
   lama: 'LaMa',
   'aot-inpainting': 'AOT Inpainting',
   'flux2-klein': 'FLUX.2 Klein',
@@ -51,6 +52,7 @@ export function defaultModel(model: ModelName): PipelineModel {
     case 'hayai-ocr':
     case 'hayai-ocr-v2.7':
     case 'pp-ocrv6-manga':
+    case 'vietocr-handwriting':
     case 'lama':
     case 'aot-inpainting':
       return { model }

@@ -206,6 +206,7 @@ function ModelOptions({
     case 'hayai-ocr':
     case 'hayai-ocr-v2.7':
     case 'pp-ocrv6-manga':
+    case 'vietocr-handwriting':
     case 'lama':
     case 'aot-inpainting':
       return null

@@ -8,7 +8,7 @@ use image::DynamicImage;
 use koharu_ml::{
     baberu_ocr::BaberuOcr, hayai_ocr::HayaiOcr, hayai_ocr_v27::HayaiOcrV27, manga_ocr::MangaOcr, manga_ocr_ar::MangaOcrAr,
     paddle_ocr_vl::PaddleOCRVLTask, paddle_ocr_vl_quantized::PaddleOCRVLQuantized,
-    pp_ocr_v6_manga::PpOcrV6Manga,
+    pp_ocr_v6_manga::PpOcrV6Manga, vietocr_handwriting::VietOcrHandwriting,
 };
 use koharu_scene::{
     Authored, EntityId, Geometry, LanguageTag, OcrAnalysis, Origin, RecognizedFrom, Region,
@@ -44,6 +44,7 @@ impl StageProcessor for Processor {
             OcrModel::HayaiOcrV27 => "hayai-ocr-v2.7",
             OcrModel::PaddleOcrVl1_6 => "paddleocr-vl-1.6",
             OcrModel::PpOcrV6Manga => "pp-ocrv6-manga",
+            OcrModel::VietOcrHandwriting => "vietocr-handwriting",
         }
     }
 
@@ -76,6 +77,7 @@ enum Model {
     HayaiV27(Arc<Mutex<HayaiOcrV27>>),
     Paddle(Arc<Mutex<PaddleOCRVLQuantized>>),
     PpOcrV6Manga(Arc<Mutex<PpOcrV6Manga>>),
+    VietOcrHandwriting(Arc<Mutex<VietOcrHandwriting>>),
 }
 
 impl Model {
@@ -102,6 +104,27 @@ impl Model {
             OcrModel::PpOcrV6Manga => Ok(Self::PpOcrV6Manga(Arc::new(Mutex::new(
                 PpOcrV6Manga::load(device).await?,
             )))),
+            OcrModel::VietOcrHandwriting => Ok(Self::VietOcrHandwriting(Arc::new(Mutex::new(
+                VietOcrHandwriting::load(device).await?,
+            )))),
+        }
+    }
+
+    /// The language assumed for text whose region has no language yet.
+    fn default_language(&self) -> &'static str {
+        match self {
+            Self::VietOcrHandwriting(_) => "vi-VN",
+            _ => "ja-JP",
+        }
+    }
+
+    /// Whether a region of this size is written vertically.
+    fn text_direction(&self, width: f64, height: f64) -> TextDirection {
+        match self {
+            // VietOCR reads horizontal lines only: a tall block is a stack of lines.
+            Self::VietOcrHandwriting(_) => TextDirection::Horizontal,
+            _ if height >= width * 1.15 => TextDirection::Vertical,
+            _ => TextDirection::Horizontal,
         }
     }
 
@@ -114,6 +137,7 @@ impl Model {
             Self::HayaiV27(_) => "hayai-ocr-v2.7",
             Self::Paddle(_) => "paddleocr-vl-1.6",
             Self::PpOcrV6Manga(_) => "pp-ocrv6-manga",
+            Self::VietOcrHandwriting(_) => "vietocr-handwriting",
         };
         let page = input.page;
         let mut targets = Vec::new();
@@ -210,6 +234,12 @@ impl Model {
                 })
                 .await?
             }
+            Self::VietOcrHandwriting(model) => {
+                infer_text(model.clone(), targets, |model, image| {
+                    model.inference(image)
+                })
+                .await?
+            }
         };
 
         let generation = generation(PRODUCER, model_name)?;
@@ -224,7 +254,7 @@ impl Model {
             let language = result
                 .previous
                 .and_then(|value| value.language)
-                .or_else(|| LanguageTag::new("ja-JP").ok());
+                .or_else(|| LanguageTag::new(self.default_language()).ok());
             edit.set(
                 result.content,
                 &SourceText {
@@ -238,11 +268,7 @@ impl Model {
                 result.region,
                 &OcrAnalysis {
                     origin: Origin::Generated(generation.clone()),
-                    direction: if max_y - min_y >= (max_x - min_x) * 1.15 {
-                        TextDirection::Vertical
-                    } else {
-                        TextDirection::Horizontal
-                    },
+                    direction: self.text_direction(max_x - min_x, max_y - min_y),
                     confidence: None,
                     line_boundaries: Vec::new(),
                 },

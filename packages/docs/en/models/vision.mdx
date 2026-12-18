@@ -14,13 +14,14 @@ Text, bubble, and panel thresholds control how much evidence each class needs. L
 
 ## OCR
 
-| Processor        | Use                                                                 |
-| ---------------- | ------------------------------------------------------------------- |
-| PaddleOCR-VL 1.6 | Default general vision-language OCR                                 |
-| Manga OCR        | Japanese manga text                                                 |
-| Baberu OCR       | Alternative manga-oriented recognition                              |
-| Hayai OCR        | Chinese, Korean, Japanese, and English manga text                   |
-| PP-OCRv6 Manga   | Line-level reading of manga and webtoon text, run with ONNX Runtime |
+| Processor           | Use                                                                 |
+| ------------------- | ------------------------------------------------------------------- |
+| PaddleOCR-VL 1.6    | Default general vision-language OCR                                 |
+| Manga OCR           | Japanese manga text                                                 |
+| Baberu OCR          | Alternative manga-oriented recognition                              |
+| Hayai OCR           | Chinese, Korean, Japanese, and English manga text                   |
+| PP-OCRv6 Manga      | Line-level reading of manga and webtoon text, run with ONNX Runtime |
+| VietOCR Handwriting | Vietnamese handwriting, read line by line with ONNX Runtime         |
 
 <Note>
   OCR reads detected text regions. Check detection first when text is missing: changing the
@@ -30,6 +31,13 @@ Text, bubble, and panel thresholds control how much evidence each class needs. L
 <Note>
   PP-OCRv6 Manga reads one text line at a time and runs on ONNX Runtime, which must be available as
   `libonnxruntime.so` next to the executable or through `ORT_DYLIB_PATH`. The Docker image bundles it.
+</Note>
+
+<Note>
+  VietOCR Handwriting reads Vietnamese handwritten lines. It splits each text region into horizontal
+  lines itself, treats the text as horizontal, and labels it `vi-VN` when the region has no language
+  yet. It also runs on ONNX Runtime, so the same library requirement applies. Printed manga lettering
+  is better served by the other processors.
 </Note>
 
 ## Inpainting

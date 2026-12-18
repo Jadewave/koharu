@@ -12,9 +12,11 @@ keywords.workspace = true
 publish.workspace = true
 
 [features]
-default = ["ppocr-manga"]
+default = ["ppocr-manga", "vietocr-handwriting"]
 # PP-OCRv6 manga runs on ONNX Runtime. Build with `default-features = false` to drop it.
 ppocr-manga = ["dep:ort"]
+# VietOCR handwriting also runs on ONNX Runtime and needs the same dynamically loaded library.
+vietocr-handwriting = ["dep:ort"]
 
 [dependencies]
 koharu-diffusion = { workspace = true }
