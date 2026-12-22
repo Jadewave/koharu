@@ -822,12 +822,10 @@ fn context_config(prepared: &PreparedPrompt, options: &GenerationOptions) -> Res
     if prepared.non_causal {
         params = params.with_attention_type(LlamaAttentionType::NonCausal);
     }
-    if let Some(n_threads) = options.n_threads {
-        params = params.with_n_threads(n_threads);
-    }
-    if let Some(n_threads_batch) = options.n_threads_batch {
-        params = params.with_n_threads_batch(n_threads_batch);
-    }
+    // llama.cpp would start four threads whatever the machine has.
+    params = params
+        .with_n_threads(options.n_threads.unwrap_or_else(available_threads))
+        .with_n_threads_batch(options.n_threads_batch.unwrap_or_else(available_threads));
     Ok(ContextConfig {
         params,
         n_batch: values.n_batch,
@@ -982,10 +980,7 @@ fn validate_image_token_range(min: i32, max: i32) -> Result<()> {
 }
 
 fn available_threads() -> i32 {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .try_into()
-        .unwrap_or(i32::MAX)
+    crate::cpu_threads().try_into().unwrap_or(i32::MAX)
 }
 
 #[cfg(test)]

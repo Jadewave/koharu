@@ -191,6 +191,12 @@ memmap2 = "0.9.11"
 # detection's 1x1 glyph mask does.
 imageproc = { git = "https://github.com/mayocream/imageproc", rev = "8c64b41c0c715449b250d6c4e06516fe8310a7fa" }
 
+[profile.release]
+# Lets the loops over masks and pixels be optimized across crates. It changes no result and
+# makes the release build take longer.
+lto = "thin"
+codegen-units = 4
+
 [profile.dev]
 debug = 1
 

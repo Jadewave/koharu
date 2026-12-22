@@ -10,6 +10,7 @@ mod minimax;
 mod openai;
 mod openai_compatible;
 mod openrouter;
+mod retry;
 mod usage;
 
 use anyhow::Context;
@@ -32,6 +33,8 @@ pub use openai_compatible::{
 };
 pub(crate) use openai_compatible::Chat;
 pub use usage::{TokenUsage, Tokens, reset_token_usage, token_usage};
+pub(crate) use retry::set_policy as set_retry_policy;
+pub use retry::{MAX_DELAY_SECS, MAX_RETRIES, RetryPolicy};
 pub use openrouter::OpenRouterConfig;
 
 use crate::{
@@ -40,6 +43,20 @@ use crate::{
 };
 
 pub(crate) async fn translate(
+    client: &Client,
+    providers: &ProvidersConfig,
+    selection: &ModelSelection,
+    generation: &GenerationConfig,
+    request: &TranslationRequest,
+) -> Result<Vec<String>> {
+    let provider = selection.provider.to_string();
+    retry::with_retries(retry::policy(), &provider, || {
+        translate_once(client, providers, selection, generation, request)
+    })
+    .await
+}
+
+async fn translate_once(
     client: &Client,
     providers: &ProvidersConfig,
     selection: &ModelSelection,
@@ -102,6 +119,20 @@ pub(crate) async fn translate(
 /// Asks the model of a hosted provider for a JSON answer and returns its text: the analysis of
 /// the work reads pages through it. A local model answers through its own backend.
 pub(crate) async fn chat_json(
+    client: &Client,
+    providers: &ProvidersConfig,
+    selection: &ModelSelection,
+    generation: &GenerationConfig,
+    chat: Chat,
+) -> Result<String> {
+    let provider = selection.provider.to_string();
+    retry::with_retries(retry::policy(), &provider, || {
+        chat_json_once(client, providers, selection, generation, chat.clone())
+    })
+    .await
+}
+
+async fn chat_json_once(
     client: &Client,
     providers: &ProvidersConfig,
     selection: &ModelSelection,

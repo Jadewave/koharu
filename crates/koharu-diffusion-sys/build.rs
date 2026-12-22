@@ -8,9 +8,9 @@ use koharu_bindgen::Generator;
 
 const HEADER: &str = "wrapper.h";
 const PUBLIC_HEADERS: &[&str] = &["include/stable-diffusion.h"];
-const FUNCTION_ALLOWLIST: &str = "^(sd_.*|str_to_.*|new_sd_ctx|free_sd_ctx|free_sd_audio|free_sd_images|generate_image|generate_video|new_upscaler_ctx|free_upscaler_ctx|upscale|get_upscale_factor|new_adetailer_ctx|free_adetailer_ctx|adetail_image|convert|convert_with_components|preprocess_canny|load_imatrix|save_imatrix|enable_imatrix_collection|disable_imatrix_collection)$";
-const TYPE_ALLOWLIST: &str = "^(sd_.*|rng_type_t|sample_method_t|scheduler_t|prediction_t|preview_t|lora_apply_mode_t|upscaler_ctx_t|adetailer_ctx_t|ggml_tensor)$";
-const VARIABLE_ALLOWLIST: &str = "^(STD_DEFAULT_RNG|CUDA_RNG|CPU_RNG|RNG_TYPE_COUNT|.*_SAMPLE_METHOD|SAMPLE_METHOD_COUNT|.*_SCHEDULER|SCHEDULER_COUNT|.*_PRED|PREDICTION_COUNT|SD_.*|PREVIEW_.*|LORA_.*)$";
+/// stable-diffusion.cpp's API: everything its header declares, but not the C library functions of
+/// the system headers it includes, which the library doesn't export.
+const API_HEADER: &str = r".*[\\/]stable-diffusion\.h";
 
 fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
@@ -34,9 +34,7 @@ fn generate_bindings(manifest_dir: &Path, out_dir: &Path) -> Result<()> {
                 .clang_arg(format!("-I{}", include_dir.display()))
                 .layout_tests(false)
                 .derive_partialeq(true)
-                .allowlist_function(FUNCTION_ALLOWLIST)
-                .allowlist_type(TYPE_ALLOWLIST)
-                .allowlist_var(VARIABLE_ALLOWLIST)
+                .allowlist_file(API_HEADER)
                 .prepend_enum_name(false)
         })
         .write_to_file(out_dir.join("bindings.rs"))

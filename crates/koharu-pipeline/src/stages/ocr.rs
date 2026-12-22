@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{StageInput, StageProcessor, finish, generation};
@@ -6,9 +7,9 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use image::DynamicImage;
 use koharu_ml::{
-    baberu_ocr::BaberuOcr, hayai_ocr::HayaiOcr, hayai_ocr_v27::HayaiOcrV27, manga_ocr::MangaOcr, manga_ocr_ar::MangaOcrAr,
+    baberu_ocr::BaberuOcr, hayai_ocr::HayaiOcr, manga_ocr_ar::MangaOcrAr,
     paddle_ocr_vl::PaddleOCRVLTask, paddle_ocr_vl_quantized::PaddleOCRVLQuantized,
-    pp_ocr_v6_manga::PpOcrV6Manga, vietocr_handwriting::VietOcrHandwriting,
+    pp_ocr_v6_manga::PpOcrV6Manga,
 };
 use koharu_scene::{
     Authored, EntityId, Geometry, LanguageTag, OcrAnalysis, Origin, RecognizedFrom, Region,
@@ -37,14 +38,11 @@ impl Processor {
 impl StageProcessor for Processor {
     fn model(&self) -> &'static str {
         match self.config {
-            OcrModel::MangaOcr => "manga-ocr",
             OcrModel::MangaOcrAr => "manga-ocr-ar",
             OcrModel::BaberuOcr => "baberu-ocr",
             OcrModel::HayaiOcr => "hayai-ocr",
-            OcrModel::HayaiOcrV27 => "hayai-ocr-v2.7",
             OcrModel::PaddleOcrVl1_6 => "paddleocr-vl-1.6",
             OcrModel::PpOcrV6Manga => "pp-ocrv6-manga",
-            OcrModel::VietOcrHandwriting => "vietocr-handwriting",
         }
     }
 
@@ -70,22 +68,17 @@ impl StageProcessor for Processor {
 }
 
 enum Model {
-    Manga(Arc<Mutex<MangaOcr>>),
     MangaAr(Arc<Mutex<MangaOcrAr>>),
     Baberu(Arc<Mutex<BaberuOcr>>),
     Hayai(Arc<Mutex<HayaiOcr>>),
-    HayaiV27(Arc<Mutex<HayaiOcrV27>>),
     Paddle(Arc<Mutex<PaddleOCRVLQuantized>>),
     PpOcrV6Manga(Arc<Mutex<PpOcrV6Manga>>),
-    VietOcrHandwriting(Arc<Mutex<VietOcrHandwriting>>),
 }
 
 impl Model {
     async fn load(device: koharu_ml::Device, config: &OcrModel) -> Result<Self> {
+        ON_CPU.store(device.backend == koharu_ml::Backend::Cpu, Ordering::Relaxed);
         match config {
-            OcrModel::MangaOcr => Ok(Self::Manga(Arc::new(Mutex::new(
-                MangaOcr::load(device).await?,
-            )))),
             OcrModel::MangaOcrAr => Ok(Self::MangaAr(Arc::new(Mutex::new(
                 MangaOcrAr::load(device).await?,
             )))),
@@ -95,49 +88,36 @@ impl Model {
             OcrModel::HayaiOcr => Ok(Self::Hayai(Arc::new(Mutex::new(
                 HayaiOcr::load(device).await?,
             )))),
-            OcrModel::HayaiOcrV27 => Ok(Self::HayaiV27(Arc::new(Mutex::new(
-                HayaiOcrV27::load(device).await?,
-            )))),
             OcrModel::PaddleOcrVl1_6 => Ok(Self::Paddle(Arc::new(Mutex::new(
                 PaddleOCRVLQuantized::load(device).await?,
             )))),
             OcrModel::PpOcrV6Manga => Ok(Self::PpOcrV6Manga(Arc::new(Mutex::new(
                 PpOcrV6Manga::load(device).await?,
             )))),
-            OcrModel::VietOcrHandwriting => Ok(Self::VietOcrHandwriting(Arc::new(Mutex::new(
-                VietOcrHandwriting::load(device).await?,
-            )))),
         }
     }
 
     /// The language assumed for text whose region has no language yet.
     fn default_language(&self) -> &'static str {
-        match self {
-            Self::VietOcrHandwriting(_) => "vi-VN",
-            _ => "ja-JP",
-        }
+        "ja-JP"
     }
 
     /// Whether a region of this size is written vertically.
     fn text_direction(&self, width: f64, height: f64) -> TextDirection {
-        match self {
-            // VietOCR reads horizontal lines only: a tall block is a stack of lines.
-            Self::VietOcrHandwriting(_) => TextDirection::Horizontal,
-            _ if height >= width * 1.15 => TextDirection::Vertical,
-            _ => TextDirection::Horizontal,
+        if height >= width * 1.15 {
+            TextDirection::Vertical
+        } else {
+            TextDirection::Horizontal
         }
     }
 
     async fn run(&self, input: StageInput) -> Result<koharu_scene::Patch> {
         let model_name = match self {
-            Self::Manga(_) => "manga-ocr",
             Self::MangaAr(_) => "manga-ocr-ar",
             Self::Baberu(_) => "baberu-ocr",
             Self::Hayai(_) => "hayai-ocr",
-            Self::HayaiV27(_) => "hayai-ocr-v2.7",
             Self::Paddle(_) => "paddleocr-vl-1.6",
             Self::PpOcrV6Manga(_) => "pp-ocrv6-manga",
-            Self::VietOcrHandwriting(_) => "vietocr-handwriting",
         };
         let page = input.page;
         let mut targets = Vec::new();
@@ -184,41 +164,19 @@ impl Model {
         }
 
         let results = match self {
-            Self::Manga(model) => {
-                infer_text(model.clone(), targets, |model, image| {
-                    model.inference(image)
-                })
-                .await?
-            }
-            Self::MangaAr(model) => {
-                infer_text(model.clone(), targets, |model, image| {
-                    model
-                        .inference(std::slice::from_ref(image))?
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| anyhow!("manga-ocr-ar returned no text"))
-                })
-                .await?
+            // These two read a whole page's lines in one pass, which is faster than one call
+            // for each and reads each line the same.
+            Self::MangaAr(model) => infer_batch(model.clone(), targets, |model, images| {
+                model.inference(images)
+            })
+            .await?,
+            Self::Hayai(model) => {
+                infer_batch(model.clone(), targets, |model, images| model.inference(images))
+                    .await?
             }
             Self::Baberu(model) => {
                 infer_text(model.clone(), targets, |model, image| {
                     model.inference(image)
-                })
-                .await?
-            }
-            Self::Hayai(model) => {
-                infer_text(model.clone(), targets, |model, image| {
-                    model.inference(image)
-                })
-                .await?
-            }
-            Self::HayaiV27(model) => {
-                infer_text(model.clone(), targets, |model, image| {
-                    model
-                        .inference(std::slice::from_ref(image))?
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| anyhow!("hayai-ocr-v2.7 returned no text"))
                 })
                 .await?
             }
@@ -229,12 +187,6 @@ impl Model {
                 .await?
             }
             Self::PpOcrV6Manga(model) => {
-                infer_text(model.clone(), targets, |model, image| {
-                    model.inference(image)
-                })
-                .await?
-            }
-            Self::VietOcrHandwriting(model) => {
                 infer_text(model.clone(), targets, |model, image| {
                     model.inference(image)
                 })
@@ -315,6 +267,61 @@ async fn infer_text<M: Send + 'static>(
                 })
             })
             .collect()
+    })
+    .await
+}
+
+/// The most lines a model reads in one pass. On an accelerator a page's lines together are
+/// faster than one at a time. On the CPU they are read one at a time: there is nothing idle for a
+/// batch to fill, the lines that finish early are still computed until the longest ends, and the
+/// batch holds more memory.
+fn ocr_batch() -> usize {
+    if ON_CPU.load(Ordering::Relaxed) {
+        1
+    } else {
+        16
+    }
+}
+
+/// Whether the recognizer was loaded on the CPU.
+static ON_CPU: AtomicBool = AtomicBool::new(false);
+
+async fn infer_batch<M: Send + 'static>(
+    model: Arc<Mutex<M>>,
+    targets: Vec<OcrTarget>,
+    inference: impl Fn(&M, &[DynamicImage]) -> Result<Vec<String>> + Send + Sync + 'static,
+) -> Result<Vec<OcrResult>> {
+    tokio_rayon::spawn(move || {
+        let model = model
+            .lock()
+            .map_err(|_| anyhow!("OCR model lock is poisoned"))?;
+        let mut results = Vec::with_capacity(targets.len());
+        let mut targets = targets.into_iter().peekable();
+        while targets.peek().is_some() {
+            let mut chunk = targets.by_ref().take(ocr_batch()).collect::<Vec<_>>();
+            // The crops go to the model; nothing reads them after.
+            let images = chunk
+                .iter_mut()
+                .map(|target| std::mem::replace(&mut target.image, DynamicImage::new_luma8(0, 0)))
+                .collect::<Vec<_>>();
+            let texts = inference(&model, &images)?;
+            anyhow::ensure!(
+                texts.len() == chunk.len(),
+                "the OCR model returned {} texts for {} lines",
+                texts.len(),
+                chunk.len()
+            );
+            for (target, text) in chunk.into_iter().zip(texts) {
+                results.push(OcrResult {
+                    content: target.content,
+                    region: target.region,
+                    geometry: target.geometry,
+                    previous: target.previous,
+                    text: normalize_ocr_text(text),
+                });
+            }
+        }
+        Ok(results)
     })
     .await
 }

@@ -16,8 +16,9 @@ async fn main() -> Result<()> {
     let image = image::open(&input)?;
     let model = HayaiOcr::load(koharu_ml::Device::default()).await?;
 
-    let warmup = model.inference(&image)?;
-    assert_eq!(warmup, "対策委員会です!");
+    let images = std::slice::from_ref(&image);
+    let warmup = model.inference(images)?;
+    assert_eq!(warmup, ["対策委員会です!"]);
     black_box(warmup);
 
     let mut criterion = Criterion::default()
@@ -30,7 +31,7 @@ async fn main() -> Result<()> {
     criterion.bench_function(&benchmark, |bencher| {
         bencher.iter(|| {
             let text = model
-                .inference(black_box(&image))
+                .inference(black_box(images))
                 .expect("Hayai OCR inference failed");
             black_box(text);
         });

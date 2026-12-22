@@ -178,6 +178,42 @@ export function TranslationPreferences({
             onChange={(max_segments) => onChange({ ...value, max_segments: max_segments ?? 40 })}
           />
         </PreferenceRow>
+        <PreferenceRow
+          title={t('settings.translation.requestRetries')}
+          description={t('settings.translation.requestRetriesDescription')}
+        >
+          <NumberField
+            label={t('settings.translation.requestRetries')}
+            value={value.request_retries}
+            min={0}
+            max={10}
+            step={1}
+            onChange={(request_retries) =>
+              onChange({
+                ...value,
+                request_retries: Math.min(10, Math.max(0, Math.round(request_retries ?? 3))),
+              })
+            }
+          />
+        </PreferenceRow>
+        <PreferenceRow
+          title={t('settings.translation.retryDelay')}
+          description={t('settings.translation.retryDelayDescription')}
+        >
+          <NumberField
+            label={t('settings.translation.retryDelay')}
+            value={value.retry_delay_secs}
+            min={0}
+            max={300}
+            step={1}
+            onChange={(retry_delay_secs) =>
+              onChange({
+                ...value,
+                retry_delay_secs: Math.min(300, Math.max(0, Math.round(retry_delay_secs ?? 5))),
+              })
+            }
+          />
+        </PreferenceRow>
       </PreferenceSection>
 
       <AnalysisPreferences

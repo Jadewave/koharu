@@ -12,26 +12,29 @@ export type ModelName = PipelineModel['model']
 
 export const modelOptions = {
   detection: ['koharu-layout-highres', 'koharu-layout-rfdetr-seg-2xl'],
-  ocr: ['paddleocr-vl-1.6', 'manga-ocr', 'manga-ocr-ar', 'baberu-ocr', 'hayai-ocr', 'hayai-ocr-v2.7', 'pp-ocrv6-manga', 'vietocr-handwriting'],
-  inpainting: ['lama', 'aot-inpainting', 'flux2-klein', 'rorem-mixed'],
+  ocr: ['paddleocr-vl-1.6', 'manga-ocr-ar', 'baberu-ocr', 'hayai-ocr', 'pp-ocrv6-manga'],
+  inpainting: ['lama', 'flux3-klein', 'qwen-image', 'qwen-image-uncensored', 'ideogram-4.6'],
 } satisfies Record<ModelStage, ModelName[]>
 
 export const modelNames: Record<ModelName, string> = {
   'koharu-layout-highres': 'Koharu Layout HighRes',
   'koharu-layout-rfdetr-seg-2xl': 'Koharu Layout RF-DETR Seg 2XL',
   'paddleocr-vl-1.6': 'PaddleOCR-VL 1.6',
-  'manga-ocr': 'Manga OCR',
   'manga-ocr-ar': 'Manga OCR AR',
   'baberu-ocr': 'Baberu OCR',
-  'hayai-ocr-v2.7': 'Hayai OCR v2.7',
   'hayai-ocr': 'Hayai OCR',
   'pp-ocrv6-manga': 'PP-OCRv6 Manga',
-  'vietocr-handwriting': 'VietOCR Handwriting',
   lama: 'LaMa',
-  'aot-inpainting': 'AOT Inpainting',
-  'flux2-klein': 'FLUX.2 Klein',
-  'rorem-mixed': 'RORem Mixed',
+  'flux3-klein': 'FLUX.3 Klein',
+  'qwen-image': 'Qwen-Image 2.1 Turbo',
+  'qwen-image-uncensored': 'Qwen-Image 2.1 Uncensored',
+  'ideogram-4.6': 'Ideogram 4.6',
 }
+
+// The instruction the edit models are given unless the user writes another one. It must match
+// `ALL_TEXT_PROMPT` of the inpainting stage, which narrows it to the chosen kind of text.
+export const defaultEditPrompt =
+  'Remove all the text, including dialogue, sound effects, and handwritten notes.\nLeave speech bubbles empty and keep everything else exactly the same.'
 
 export function defaultModel(model: ModelName): PipelineModel {
   switch (model) {
@@ -46,20 +49,17 @@ export function defaultModel(model: ModelName): PipelineModel {
     case 'koharu-layout-rfdetr-seg-2xl':
       return { model, text_threshold: null, bubble_threshold: null, panel_threshold: null }
     case 'paddleocr-vl-1.6':
-    case 'manga-ocr':
     case 'manga-ocr-ar':
     case 'baberu-ocr':
     case 'hayai-ocr':
-    case 'hayai-ocr-v2.7':
     case 'pp-ocrv6-manga':
-    case 'vietocr-handwriting':
     case 'lama':
-    case 'aot-inpainting':
       return { model }
-    case 'flux2-klein':
-      return { model, prompt: 'Remove the text and reconstruct the background.' }
-    case 'rorem-mixed':
-      return { model }
+    case 'flux3-klein':
+    case 'qwen-image':
+    case 'qwen-image-uncensored':
+    case 'ideogram-4.6':
+      return { model, prompt: defaultEditPrompt }
   }
 }
 
@@ -112,16 +112,11 @@ export function replaceStage(
         inpainting: model as InpaintingModel,
         processor: {
           ...config.processor,
-          ...(model.model === 'flux2-klein'
-            ? { 'flux2-klein': { prompt: model.prompt ?? undefined } }
-            : {}),
-          ...(model.model === 'rorem-mixed'
-            ? {
-                'rorem-mixed': {
-                  prompt: model.prompt ?? undefined,
-                  negative_prompt: model.negative_prompt ?? undefined,
-                },
-              }
+          ...(model.model === 'flux3-klein' ||
+          model.model === 'qwen-image' ||
+          model.model === 'qwen-image-uncensored' ||
+          model.model === 'ideogram-4.6'
+            ? { [model.model]: { prompt: model.prompt ?? undefined } }
             : {}),
         },
       }

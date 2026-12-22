@@ -2,6 +2,7 @@ mod clean;
 mod detection;
 mod detection_highres;
 mod inpainting;
+mod scope_mask;
 mod ocr;
 mod text_mask;
 mod translation;
@@ -14,7 +15,7 @@ use koharu_scene::{Edit, EntityId, Generation, Patch, ProducerId, Snapshot};
 
 pub use detection::KoharuLayoutRFDetrSeg2XLConfig;
 pub use detection_highres::KoharuLayoutHighresConfig;
-pub use inpainting::{Flux2KleinConfig, RoremMixedConfig};
+pub use inpainting::EditInpaintConfig;
 
 use crate::{Bounds, DetectionModel, ImageCache, InpaintingMask, PipelineConfig, Stage};
 
@@ -106,7 +107,7 @@ impl Stages {
             },
             ocr: ocr::Processor::new(config.ocr.clone(), device.clone()),
             translation: translation::Processor::new(config.translation.clone(), translator),
-            inpainting: inpainting::Processor::new(config.inpainting()?, device.clone())?,
+            inpainting: inpainting::Processor::new(config.inpainting()?, config.inpaint_scope, device.clone())?,
         })
     }
 

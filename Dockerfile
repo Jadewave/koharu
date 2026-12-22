@@ -164,6 +164,10 @@ RUN chown -R 1000:1000 /app \
 
 ENV LD_LIBRARY_PATH=/app
 ENV WGPU_BACKEND=vulkan
+# Sized for a 2 vCPU machine; change or remove it on another one (without it the app uses the
+# processors the container is allowed). PASSIVE makes idle OpenMP threads sleep instead of
+# spinning on the processors the other libraries need.
+ENV OMP_WAIT_POLICY=PASSIVE
 
 EXPOSE 7860
 

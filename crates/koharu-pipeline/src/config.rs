@@ -4,8 +4,81 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use specta::Type;
 
 use crate::stages::{
-    Flux2KleinConfig, KoharuLayoutHighresConfig, KoharuLayoutRFDetrSeg2XLConfig, RoremMixedConfig,
+    EditInpaintConfig, KoharuLayoutHighresConfig, KoharuLayoutRFDetrSeg2XLConfig,
 };
+
+/// Which lettering the inpainting stage erases from a page.
+///
+/// Text comes in three kinds, the role the detector (or the user, in the editor) gave it:
+/// "dialogue" (inside a speech balloon), "free text" (outside the balloons, which is often spoken
+/// too, besides captions, narration and signs) and "sound effects" (SFX), lettering drawn into
+/// the art and the hardest to erase cleanly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+pub enum InpaintScope {
+    /// All the text, sound effects included.
+    #[default]
+    #[serde(rename = "all")]
+    All,
+    /// Dialogue and free text; the sound effects stay.
+    #[serde(rename = "no-sfx")]
+    NoSfx,
+    /// Only the text inside speech balloons.
+    #[serde(rename = "dialogue")]
+    Dialogue,
+    /// Only the text outside speech balloons, spoken or not; the sound effects stay.
+    #[serde(rename = "free-text")]
+    FreeText,
+}
+
+impl InpaintScope {
+    pub(crate) const DIALOGUE_BIT: u8 = 0b001;
+    pub(crate) const FREE_TEXT_BIT: u8 = 0b010;
+    const SFX_BIT: u8 = 0b100;
+
+    /// The kinds of text the scope erases, one bit each.
+    pub(crate) const fn bits(self) -> u8 {
+        match self {
+            Self::All => Self::DIALOGUE_BIT | Self::FREE_TEXT_BIT | Self::SFX_BIT,
+            Self::NoSfx => Self::DIALOGUE_BIT | Self::FREE_TEXT_BIT,
+            Self::Dialogue => Self::DIALOGUE_BIT,
+            Self::FreeText => Self::FREE_TEXT_BIT,
+        }
+    }
+
+    /// The name the scope goes by in the cleanup layer, the settings file and the CLI.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::NoSfx => "no-sfx",
+            Self::Dialogue => "dialogue",
+            Self::FreeText => "free-text",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::All, Self::NoSfx, Self::Dialogue, Self::FreeText]
+            .into_iter()
+            .find(|scope| scope.as_str() == value)
+    }
+
+    /// What a page holds once it has been cleaned with `self` after `before`.
+    #[must_use]
+    pub fn and(self, before: Self) -> Self {
+        let bits = self.bits() | before.bits();
+        [Self::Dialogue, Self::FreeText, Self::NoSfx]
+            .into_iter()
+            .find(|scope| scope.bits() == bits)
+            .unwrap_or(Self::All)
+    }
+
+    /// Whether a page cleaned with `done` needs nothing more to be cleaned with `self`.
+    #[must_use]
+    pub const fn covered_by(self, done: Self) -> bool {
+        self.bits() & !done.bits() == 0
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Type)]
 pub struct PipelineConfig {
@@ -13,6 +86,9 @@ pub struct PipelineConfig {
     pub ocr: OcrModel,
     pub translation: TranslationConfig,
     pub inpainting: InpaintingModel,
+    /// Which text the inpainting stage erases: all of it, only the dialogue (inside speech
+    /// balloons) or only the free text (everything outside them).
+    pub inpaint_scope: InpaintScope,
     /// Settings for every model are kept independently of the active model.
     /// The active stage fields above only select which profile is used.
     pub processor: ProcessorConfig,
@@ -25,6 +101,7 @@ struct PipelineFile {
     ocr: ModelSelection,
     translation: TranslationConfig,
     inpainting: ModelSelection,
+    inpaint_scope: InpaintScope,
     #[serde(default)]
     processor: ProcessorConfig,
 }
@@ -42,6 +119,7 @@ impl Default for PipelineFile {
             inpainting: ModelSelection {
                 model: "lama".to_owned(),
             },
+            inpaint_scope: InpaintScope::default(),
             processor: ProcessorConfig::default(),
         }
     }
@@ -64,19 +142,17 @@ impl Serialize for PipelineConfig {
         };
         let ocr = match &self.ocr {
             OcrModel::PaddleOcrVl1_6 => "paddleocr-vl-1.6",
-            OcrModel::MangaOcr => "manga-ocr",
             OcrModel::MangaOcrAr => "manga-ocr-ar",
             OcrModel::BaberuOcr => "baberu-ocr",
             OcrModel::HayaiOcr => "hayai-ocr",
-            OcrModel::HayaiOcrV27 => "hayai-ocr-v2.7",
             OcrModel::PpOcrV6Manga => "pp-ocrv6-manga",
-            OcrModel::VietOcrHandwriting => "vietocr-handwriting",
         };
         let inpainting = match &self.inpainting {
             InpaintingModel::LaMa {} => "lama",
-            InpaintingModel::AotInpainting {} => "aot-inpainting",
-            InpaintingModel::Flux2Klein(_) => "flux2-klein",
-            InpaintingModel::RoremMixed(_) => "rorem-mixed",
+            InpaintingModel::Flux3Klein(_) => "flux3-klein",
+            InpaintingModel::QwenImage(_) => "qwen-image",
+            InpaintingModel::QwenImageUncensored(_) => "qwen-image-uncensored",
+            InpaintingModel::Ideogram46(_) => "ideogram-4.6",
         };
         let mut processor = self.processor.clone();
         match &self.detection {
@@ -92,13 +168,21 @@ impl Serialize for PipelineConfig {
             }
         }
         match &self.inpainting {
-            InpaintingModel::Flux2Klein(config) => {
-                processor.flux2_klein.get_or_insert_with(|| config.clone());
+            InpaintingModel::Flux3Klein(config) => {
+                processor.flux3_klein.get_or_insert_with(|| config.clone());
             }
-            InpaintingModel::RoremMixed(config) => {
-                processor.rorem_mixed.get_or_insert_with(|| config.clone());
+            InpaintingModel::QwenImage(config) => {
+                processor.qwen_image.get_or_insert_with(|| config.clone());
             }
-            InpaintingModel::LaMa {} | InpaintingModel::AotInpainting {} => {}
+            InpaintingModel::QwenImageUncensored(config) => {
+                processor
+                    .qwen_image_uncensored
+                    .get_or_insert_with(|| config.clone());
+            }
+            InpaintingModel::Ideogram46(config) => {
+                processor.ideogram_4_6.get_or_insert_with(|| config.clone());
+            }
+            InpaintingModel::LaMa {} => {}
         }
         PipelineFile {
             detection: ModelSelection {
@@ -111,6 +195,7 @@ impl Serialize for PipelineConfig {
             inpainting: ModelSelection {
                 model: inpainting.to_owned(),
             },
+            inpaint_scope: self.inpaint_scope,
             processor,
         }
         .serialize(serializer)
@@ -144,13 +229,16 @@ impl<'de> Deserialize<'de> for PipelineConfig {
         };
         let ocr = match file.ocr.model.as_str() {
             "paddleocr-vl-1.6" => OcrModel::PaddleOcrVl1_6,
-            "manga-ocr" => OcrModel::MangaOcr,
             "manga-ocr-ar" => OcrModel::MangaOcrAr,
             "baberu-ocr" => OcrModel::BaberuOcr,
-            "hayai-ocr" => OcrModel::HayaiOcr,
-            "hayai-ocr-v2.7" => OcrModel::HayaiOcrV27,
+            // Hayai OCR v2.7 is the Hayai OCR the app ships now.
+            "hayai-ocr" | "hayai-ocr-v2.7" => OcrModel::HayaiOcr,
             "pp-ocrv6-manga" => OcrModel::PpOcrV6Manga,
-            "vietocr-handwriting" => OcrModel::VietOcrHandwriting,
+            // Models the app no longer ships: the settings of an earlier version still load.
+            "manga-ocr" | "vietocr-handwriting" => {
+                tracing::warn!(model = %file.ocr.model, "this OCR model is no longer available; using PaddleOCR-VL 1.6");
+                OcrModel::PaddleOcrVl1_6
+            }
             model => {
                 return Err(serde::de::Error::custom(format!(
                     "unsupported OCR model {model}"
@@ -159,12 +247,25 @@ impl<'de> Deserialize<'de> for PipelineConfig {
         };
         let inpainting = match file.inpainting.model.as_str() {
             "lama" => InpaintingModel::LaMa {},
-            "aot-inpainting" => InpaintingModel::AotInpainting {},
-            "flux2-klein" => {
-                InpaintingModel::Flux2Klein(file.processor.flux2_klein.clone().unwrap_or_default())
+            "flux3-klein" => {
+                InpaintingModel::Flux3Klein(file.processor.flux3_klein.clone().unwrap_or_default())
             }
-            "rorem-mixed" => {
-                InpaintingModel::RoremMixed(file.processor.rorem_mixed.clone().unwrap_or_default())
+            "qwen-image" => InpaintingModel::QwenImage(
+                file.processor.qwen_image.clone().unwrap_or_default(),
+            ),
+            "qwen-image-uncensored" => InpaintingModel::QwenImageUncensored(
+                file.processor
+                    .qwen_image_uncensored
+                    .clone()
+                    .unwrap_or_default(),
+            ),
+            "ideogram-4.6" => InpaintingModel::Ideogram46(
+                file.processor.ideogram_4_6.clone().unwrap_or_default(),
+            ),
+            // Models the app no longer ships: the settings of an earlier version still load.
+            "aot-inpainting" | "flux2-klein" | "rorem-mixed" => {
+                tracing::warn!(model = %file.inpainting.model, "this inpainting model is no longer available; using LaMa");
+                InpaintingModel::LaMa {}
             }
             model => {
                 return Err(serde::de::Error::custom(format!(
@@ -177,6 +278,7 @@ impl<'de> Deserialize<'de> for PipelineConfig {
             ocr,
             translation: file.translation,
             inpainting,
+            inpaint_scope: file.inpaint_scope,
             processor: file.processor,
         })
     }
@@ -189,6 +291,7 @@ impl Default for PipelineConfig {
             ocr: OcrModel::PaddleOcrVl1_6,
             translation: TranslationConfig::default(),
             inpainting: InpaintingModel::LaMa {},
+            inpaint_scope: InpaintScope::default(),
             processor: ProcessorConfig::default(),
         }
     }
@@ -228,9 +331,24 @@ pub struct TranslationConfig {
     /// once its lines would pass this, which keeps the answer within the output limit. A single
     /// page is always translated whole.
     pub max_segments: usize,
+    /// How many times a request to a hosted provider is sent again when it fails, for any
+    /// reason. 0 sends each request once.
+    #[serde(default = "default_request_retries")]
+    pub request_retries: u32,
+    /// The seconds to wait before each of those retries.
+    #[serde(default = "default_retry_delay_secs")]
+    pub retry_delay_secs: u32,
     #[specta(type = String)]
     pub target_language: Language,
     pub instructions: Option<String>,
+}
+
+fn default_request_retries() -> u32 {
+    koharu_translator::RetryPolicy::DEFAULT.retries
+}
+
+fn default_retry_delay_secs() -> u32 {
+    koharu_translator::RetryPolicy::DEFAULT.delay.as_secs() as u32
 }
 
 impl Default for TranslationConfig {
@@ -245,6 +363,8 @@ impl Default for TranslationConfig {
             local_image_tokens: 700,
             context_summary_chars: 1500,
             max_segments: 40,
+            request_retries: default_request_retries(),
+            retry_delay_secs: default_retry_delay_secs(),
             target_language: Language::English,
             instructions: None,
         }
@@ -278,16 +398,29 @@ impl PipelineConfig {
     pub fn inpainting(&self) -> Result<InpaintingModel> {
         match &self.inpainting {
             InpaintingModel::LaMa {} => Ok(InpaintingModel::LaMa {}),
-            InpaintingModel::AotInpainting {} => Ok(InpaintingModel::AotInpainting {}),
-            InpaintingModel::Flux2Klein(config) => Ok(InpaintingModel::Flux2Klein(
+            InpaintingModel::Flux3Klein(config) => Ok(InpaintingModel::Flux3Klein(
                 self.processor
-                    .flux2_klein
+                    .flux3_klein
                     .clone()
                     .unwrap_or_else(|| config.clone()),
             )),
-            InpaintingModel::RoremMixed(config) => Ok(InpaintingModel::RoremMixed(
+            InpaintingModel::QwenImage(config) => Ok(InpaintingModel::QwenImage(
                 self.processor
-                    .rorem_mixed
+                    .qwen_image
+                    .clone()
+                    .unwrap_or_else(|| config.clone()),
+            )),
+            InpaintingModel::QwenImageUncensored(config) => {
+                Ok(InpaintingModel::QwenImageUncensored(
+                    self.processor
+                        .qwen_image_uncensored
+                        .clone()
+                        .unwrap_or_else(|| config.clone()),
+                ))
+            }
+            InpaintingModel::Ideogram46(config) => Ok(InpaintingModel::Ideogram46(
+                self.processor
+                    .ideogram_4_6
                     .clone()
                     .unwrap_or_else(|| config.clone()),
             )),
@@ -295,21 +428,21 @@ impl PipelineConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let translation = &self.translation;
+        if translation.request_retries > koharu_translator::MAX_RETRIES {
+            bail!(
+                "request retries must be at most {}",
+                koharu_translator::MAX_RETRIES
+            )
+        }
+        if translation.retry_delay_secs > koharu_translator::MAX_DELAY_SECS {
+            bail!(
+                "retry delay must be at most {} seconds",
+                koharu_translator::MAX_DELAY_SECS
+            )
+        }
         let _ = self.detection()?;
         let _ = self.inpainting()?;
-        if !matches!(
-            self.ocr,
-            OcrModel::PaddleOcrVl1_6
-                | OcrModel::MangaOcr
-                | OcrModel::MangaOcrAr
-                | OcrModel::BaberuOcr
-                | OcrModel::HayaiOcr
-                | OcrModel::HayaiOcrV27
-                | OcrModel::PpOcrV6Manga
-                | OcrModel::VietOcrHandwriting
-        ) {
-            bail!("unsupported OCR model")
-        }
         Ok(())
     }
 }
@@ -321,10 +454,14 @@ pub struct ProcessorConfig {
     pub koharu_layout_highres: Option<KoharuLayoutHighresConfig>,
     #[serde(rename = "koharu-layout-rfdetr-seg-2xl")]
     pub koharu_layout_rfdetr_seg_2xl: Option<KoharuLayoutRFDetrSeg2XLConfig>,
-    #[serde(rename = "flux2-klein")]
-    pub flux2_klein: Option<Flux2KleinConfig>,
-    #[serde(rename = "rorem-mixed")]
-    pub rorem_mixed: Option<RoremMixedConfig>,
+    #[serde(rename = "flux3-klein")]
+    pub flux3_klein: Option<EditInpaintConfig>,
+    #[serde(rename = "qwen-image")]
+    pub qwen_image: Option<EditInpaintConfig>,
+    #[serde(rename = "qwen-image-uncensored")]
+    pub qwen_image_uncensored: Option<EditInpaintConfig>,
+    #[serde(rename = "ideogram-4.6")]
+    pub ideogram_4_6: Option<EditInpaintConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -341,20 +478,14 @@ pub enum DetectionModel {
 pub enum OcrModel {
     #[serde(rename = "paddleocr-vl-1.6")]
     PaddleOcrVl1_6,
-    #[serde(rename = "manga-ocr")]
-    MangaOcr,
     #[serde(rename = "manga-ocr-ar")]
     MangaOcrAr,
     #[serde(rename = "baberu-ocr")]
     BaberuOcr,
     #[serde(rename = "hayai-ocr")]
     HayaiOcr,
-    #[serde(rename = "hayai-ocr-v2.7")]
-    HayaiOcrV27,
     #[serde(rename = "pp-ocrv6-manga")]
     PpOcrV6Manga,
-    #[serde(rename = "vietocr-handwriting")]
-    VietOcrHandwriting,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -362,12 +493,14 @@ pub enum OcrModel {
 pub enum InpaintingModel {
     #[serde(rename = "lama")]
     LaMa {},
-    #[serde(rename = "aot-inpainting")]
-    AotInpainting {},
-    #[serde(rename = "flux2-klein")]
-    Flux2Klein(Flux2KleinConfig),
-    #[serde(rename = "rorem-mixed")]
-    RoremMixed(RoremMixedConfig),
+    #[serde(rename = "flux3-klein")]
+    Flux3Klein(EditInpaintConfig),
+    #[serde(rename = "qwen-image")]
+    QwenImage(EditInpaintConfig),
+    #[serde(rename = "qwen-image-uncensored")]
+    QwenImageUncensored(EditInpaintConfig),
+    #[serde(rename = "ideogram-4.6")]
+    Ideogram46(EditInpaintConfig),
 }
 
 #[cfg(test)]
@@ -397,11 +530,10 @@ mod tests {
                 model = "baberu-ocr"
 
                 [inpainting]
-                model = "rorem-mixed"
+                model = "qwen-image"
 
-                [processor."rorem-mixed"]
+                [processor."qwen-image"]
                 prompt = "Remove the lettering."
-                negative_prompt = "letters, words"
             "#,
         )
         .unwrap();
@@ -413,9 +545,7 @@ mod tests {
         assert!(matches!(config.ocr, OcrModel::BaberuOcr));
         assert!(matches!(
             config.inpainting(),
-            Ok(InpaintingModel::RoremMixed(config))
-                if config.prompt == "Remove the lettering."
-                    && config.negative_prompt == "letters, words"
+            Ok(InpaintingModel::QwenImage(config)) if config.prompt == "Remove the lettering."
         ));
     }
 
@@ -434,16 +564,97 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_vietocr_handwriting_recognizer() {
-        let config: PipelineConfig = toml::from_str(
-            r#"
-                [ocr]
-                model = "vietocr-handwriting"
-            "#,
-        )
-        .unwrap();
+    fn hayai_ocr_v2_7_is_the_hayai_ocr() {
+        for name in ["hayai-ocr", "hayai-ocr-v2.7"] {
+            let config: PipelineConfig =
+                toml::from_str(&format!("[ocr]\nmodel = \"{name}\"\n")).unwrap();
+            assert!(matches!(config.ocr, OcrModel::HayaiOcr), "{name}");
+        }
+    }
 
-        assert!(matches!(config.ocr, OcrModel::VietOcrHandwriting));
+    #[test]
+    fn models_the_app_no_longer_ships_fall_back_instead_of_failing_to_load() {
+        for name in ["manga-ocr", "vietocr-handwriting"] {
+            let config: PipelineConfig =
+                toml::from_str(&format!("[ocr]\nmodel = \"{name}\"\n")).unwrap();
+            assert!(matches!(config.ocr, OcrModel::PaddleOcrVl1_6), "{name}");
+        }
+        for name in ["aot-inpainting", "flux2-klein", "rorem-mixed"] {
+            let config: PipelineConfig =
+                toml::from_str(&format!("[inpainting]\nmodel = \"{name}\"\n")).unwrap();
+            assert!(matches!(config.inpainting, InpaintingModel::LaMa {}), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_inpainting_model_parses_with_its_own_prompt() {
+        for (name, check) in [
+            ("flux3-klein", 0),
+            ("qwen-image", 1),
+            ("qwen-image-uncensored", 2),
+            ("ideogram-4.6", 3),
+        ] {
+            let config: PipelineConfig = toml::from_str(&format!(
+                "[inpainting]\nmodel = \"{name}\"\n[processor.\"{name}\"]\nprompt = \"p\"\n"
+            ))
+            .unwrap();
+            let prompt = match config.inpainting().unwrap() {
+                InpaintingModel::Flux3Klein(c) if check == 0 => c.prompt,
+                InpaintingModel::QwenImage(c) if check == 1 => c.prompt,
+                InpaintingModel::QwenImageUncensored(c) if check == 2 => c.prompt,
+                InpaintingModel::Ideogram46(c) if check == 3 => c.prompt,
+                other => panic!("{name} parsed as {other:?}"),
+            };
+            assert_eq!(prompt, "p");
+            assert!(config.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn the_inpaint_scope_defaults_to_all_text_and_round_trips() {
+        assert_eq!(PipelineConfig::default().inpaint_scope, InpaintScope::All);
+        for scope in [
+            InpaintScope::All,
+            InpaintScope::NoSfx,
+            InpaintScope::Dialogue,
+            InpaintScope::FreeText,
+        ] {
+            let config = PipelineConfig {
+                inpaint_scope: scope,
+                ..PipelineConfig::default()
+            };
+            let document = toml::to_string(&config).unwrap();
+            let restored = toml::from_str::<PipelineConfig>(&document).unwrap();
+            assert_eq!(restored.inpaint_scope, scope, "{document}");
+        }
+        let config = toml::from_str::<PipelineConfig>("inpaint_scope = \"free-text\"").unwrap();
+        assert_eq!(config.inpaint_scope, InpaintScope::FreeText);
+    }
+
+    #[test]
+    fn a_page_cleaned_of_one_kind_of_text_still_needs_the_other() {
+        use InpaintScope::{All, Dialogue, FreeText};
+        assert!(Dialogue.covered_by(Dialogue) && Dialogue.covered_by(All));
+        assert!(!Dialogue.covered_by(FreeText) && !All.covered_by(Dialogue));
+        assert_eq!(Dialogue.and(FreeText), InpaintScope::NoSfx);
+        assert_eq!(InpaintScope::NoSfx.and(All), All);
+        assert_eq!(Dialogue.and(Dialogue), Dialogue);
+        assert!(Dialogue.covered_by(InpaintScope::NoSfx));
+        assert!(!All.covered_by(InpaintScope::NoSfx));
+    }
+
+    #[test]
+    fn request_retries_have_defaults_and_limits() {
+        let config = PipelineConfig::default();
+        assert_eq!(config.translation.request_retries, 3);
+        assert_eq!(config.translation.retry_delay_secs, 5);
+        let mut config = config;
+        config.translation.request_retries = koharu_translator::MAX_RETRIES + 1;
+        assert!(config.validate().is_err());
+        config.translation.request_retries = 0;
+        config.translation.retry_delay_secs = koharu_translator::MAX_DELAY_SECS + 1;
+        assert!(config.validate().is_err());
+        config.translation.retry_delay_secs = 0;
         assert!(config.validate().is_ok());
     }
 
@@ -489,14 +700,14 @@ mod tests {
                 model = "koharu-layout-rfdetr-seg-2xl"
 
                 [inpainting]
-                model = "flux2-klein"
+                model = "flux3-klein"
 
                 [processor."koharu-layout-rfdetr-seg-2xl"]
                 text_threshold = 0.25
                 bubble_threshold = 0.45
                 panel_threshold = 0.55
 
-                [processor."flux2-klein"]
+                [processor."flux3-klein"]
                 prompt = "Reconstruct the illustration without text."
             "#,
         )
@@ -511,7 +722,7 @@ mod tests {
         ));
         assert!(matches!(
             config.inpainting().unwrap(),
-            InpaintingModel::Flux2Klein(config)
+            InpaintingModel::Flux3Klein(config)
                 if config.prompt == "Reconstruct the illustration without text."
         ));
     }
@@ -524,15 +735,15 @@ mod tests {
                 model = "koharu-layout-rfdetr-seg-2xl"
 
                 [inpainting]
-                model = "flux2-klein"
+                model = "flux3-klein"
 
-                [processor."flux2-klein"]
+                [processor."flux3-klein"]
                 prompt = "saved prompt"
             "#,
         )
         .unwrap();
 
-        let InpaintingModel::Flux2Klein(config) = config.inpainting().unwrap() else {
+        let InpaintingModel::Flux3Klein(config) = config.inpainting().unwrap() else {
             panic!("expected FLUX profile")
         };
         assert_eq!(config.prompt, "saved prompt");
@@ -547,22 +758,23 @@ mod tests {
             }),
             ocr: OcrModel::PaddleOcrVl1_6,
             translation: TranslationConfig::default(),
-            inpainting: InpaintingModel::Flux2Klein(Flux2KleinConfig {
+            inpainting: InpaintingModel::Flux3Klein(EditInpaintConfig {
                 prompt: "Keep the line art.".to_owned(),
             }),
+            inpaint_scope: InpaintScope::default(),
             processor: ProcessorConfig::default(),
         };
         let document = toml::to_string(&config).unwrap();
         assert!(document.contains("[detection]\nmodel = \"koharu-layout-rfdetr-seg-2xl\""));
         assert!(document.contains("[processor.koharu-layout-rfdetr-seg-2xl]"));
-        assert!(document.contains("[processor.flux2-klein]"));
+        assert!(document.contains("[processor.flux3-klein]"));
         assert!(document.contains("[translation]"));
         assert!(!document.contains("prompt = \"Keep the line art.\"\n[inpainting]"));
 
         let restored = toml::from_str::<PipelineConfig>(&document).unwrap();
         assert!(matches!(
             restored.inpainting().unwrap(),
-            InpaintingModel::Flux2Klein(config) if config.prompt == "Keep the line art."
+            InpaintingModel::Flux3Klein(config) if config.prompt == "Keep the line art."
         ));
     }
 }

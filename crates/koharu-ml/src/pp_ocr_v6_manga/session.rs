@@ -31,7 +31,12 @@ impl OnnxSession {
         // With `load-dynamic`, a missing library panics inside `ort` rather than
         // returning an error; surface it as an ordinary load failure.
         let session = std::panic::catch_unwind(move || {
-            ort::session::Session::builder().and_then(|builder| builder.commit_from_file(&path))
+            ort::session::Session::builder()
+                // ONNX Runtime would count the host's processors, and its idle threads spin
+                // on the processors the other libraries need.
+                .and_then(|builder| builder.with_intra_threads(crate::cpu_threads()))
+                .and_then(|builder| builder.with_intra_op_spinning(false))
+                .and_then(|builder| builder.commit_from_file(&path))
         })
         .map_err(|_| {
             anyhow!(

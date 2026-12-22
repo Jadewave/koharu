@@ -22,6 +22,8 @@ async fn main() -> Result<()> {
 
     koharu_ml::init().await?;
     let model = HayaiOcr::load(koharu_ml::device(cli.cpu)).await?;
-    println!("{}", model.inference(&image)?);
+    for text in model.inference(std::slice::from_ref(&image))? {
+        println!("{text}");
+    }
     Ok(())
 }

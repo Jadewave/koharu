@@ -411,6 +411,14 @@
     "loading": "Loading preferences…",
     "pipeline": {
       "description": "Choose the models and options used to process each page.",
+      "inpaintScope": {
+        "all": "All text (sound effects included)",
+        "description": "Which text inpainting erases. Dialogue is the text inside speech balloons; free text is outside them and can be spoken lines too. Sound effects are drawn into the art and are the hardest to erase cleanly. A text's role can be changed in the editor.",
+        "dialogue": "Dialogue only (inside speech balloons)",
+        "free-text": "Free text only (outside speech balloons, no sound effects)",
+        "no-sfx": "All except sound effects",
+        "title": "Text to erase"
+      },
       "modelLabel": "{{stage}} model",
       "options": {
         "onomatopoeiaThreshold": "Onomatopoeia threshold",
@@ -494,6 +502,10 @@
       "localImageTokensDescription": "The most tokens one page image may take for a local model: this is how sharp the model sees a page. Higher costs memory and time on every page of a request, so use fewer pages per request. Local models only.",
       "maxSegments": "Max lines per request",
       "maxSegmentsDescription": "No more pages are added to a request once its OCR lines would pass this number. A single page is always translated whole.",
+      "requestRetries": "Retries when a request fails",
+      "requestRetriesDescription": "How many times a request to a translation provider is sent again when it fails, for any reason. 0 sends every request once. At most 10.",
+      "retryDelay": "Wait before each retry (seconds)",
+      "retryDelayDescription": "How long to wait before every retry. At most 300.",
       "model": "Model",
       "modelDescription": "Provider labels identify where each model runs; connections are configured separately.",
       "modelQuantization": "Model quantization",

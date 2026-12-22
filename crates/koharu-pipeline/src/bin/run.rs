@@ -10,8 +10,8 @@ use anyhow::{Context as _, Result};
 use clap::{Parser, ValueEnum};
 use koharu_config::Config;
 use koharu_pipeline::{
-    Committer, DetectionModel, Flux2KleinConfig, InpaintingModel, KoharuLayoutRFDetrSeg2XLConfig,
-    OcrModel, Operation, Pipeline, PipelineConfig, Progress, Request, RoremMixedConfig, Scope,
+    Committer, DetectionModel, EditInpaintConfig, InpaintingModel, KoharuLayoutRFDetrSeg2XLConfig,
+    OcrModel, Operation, Pipeline, PipelineConfig, Progress, Request, Scope,
     StageOutput, TranslationConfig,
 };
 use koharu_rasterizer::{RasterOptions, Rasterizer};
@@ -46,8 +46,26 @@ struct Arguments {
     #[arg(long, default_value = "gemma4-12b-it")]
     llm: String,
 
+    /// Which text to erase: all, no-sfx (all but sound effects), dialogue (inside speech
+    /// balloons) or free-text (outside them).
+    #[arg(long, value_parser = parse_scope, default_value = "all")]
+    inpaint_scope: koharu_pipeline::InpaintScope,
+
+    /// How many times a request a hosted provider did not answer is sent again.
+    #[arg(long, default_value_t = koharu_translator::RetryPolicy::DEFAULT.retries)]
+    request_retries: u32,
+
+    /// The seconds to wait before each of those retries.
+    #[arg(long, default_value_t = koharu_translator::RetryPolicy::DEFAULT.delay.as_secs() as u32)]
+    retry_delay_secs: u32,
+
     #[arg(long)]
     cpu: bool,
+}
+
+fn parse_scope(value: &str) -> Result<koharu_pipeline::InpaintScope, String> {
+    koharu_pipeline::InpaintScope::parse(value)
+        .ok_or_else(|| format!("expected all, no-sfx, dialogue or free-text, not {value}"))
 }
 
 struct SessionCommitter<'a>(&'a mut Session);
@@ -69,32 +87,28 @@ enum DetectionChoice {
 enum OcrChoice {
     #[value(name = "paddleocr-vl-1.6")]
     PaddleOcrVl1_6,
-    #[value(name = "manga-ocr")]
-    MangaOcr,
     #[value(name = "manga-ocr-ar")]
     MangaOcrAr,
     #[value(name = "baberu-ocr")]
     BaberuOcr,
     #[value(name = "hayai-ocr")]
     HayaiOcr,
-    #[value(name = "hayai-ocr-v2.7")]
-    HayaiOcrV27,
     #[value(name = "pp-ocrv6-manga")]
     PpOcrV6Manga,
-    #[value(name = "vietocr-handwriting")]
-    VietOcrHandwriting,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum InpaintingChoice {
     #[value(name = "lama")]
     LaMa,
-    #[value(name = "aot-inpainting")]
-    AotInpainting,
-    #[value(name = "flux2-klein")]
-    Flux2Klein,
-    #[value(name = "rorem-mixed")]
-    RoremMixed,
+    #[value(name = "flux3-klein")]
+    Flux3Klein,
+    #[value(name = "qwen-image")]
+    QwenImage,
+    #[value(name = "qwen-image-uncensored")]
+    QwenImageUncensored,
+    #[value(name = "ideogram-4.6")]
+    Ideogram46,
 }
 
 impl Arguments {
@@ -109,13 +123,10 @@ impl Arguments {
             },
             ocr: match self.ocr {
                 OcrChoice::PaddleOcrVl1_6 => OcrModel::PaddleOcrVl1_6,
-                OcrChoice::MangaOcr => OcrModel::MangaOcr,
                 OcrChoice::MangaOcrAr => OcrModel::MangaOcrAr,
                 OcrChoice::BaberuOcr => OcrModel::BaberuOcr,
                 OcrChoice::HayaiOcr => OcrModel::HayaiOcr,
-                OcrChoice::HayaiOcrV27 => OcrModel::HayaiOcrV27,
                 OcrChoice::PpOcrV6Manga => OcrModel::PpOcrV6Manga,
-                OcrChoice::VietOcrHandwriting => OcrModel::VietOcrHandwriting,
             },
             translation: TranslationConfig {
                 model: ModelSelection {
@@ -133,19 +144,27 @@ impl Arguments {
                 local_image_tokens: 700,
                 context_summary_chars: 1500,
                 max_segments: 40,
+                request_retries: self.request_retries,
+                retry_delay_secs: self.retry_delay_secs,
                 target_language: self.target_language,
                 instructions: self.translation_instructions.clone(),
             },
             inpainting: match self.inpainting {
                 InpaintingChoice::LaMa => InpaintingModel::LaMa {},
-                InpaintingChoice::AotInpainting => InpaintingModel::AotInpainting {},
-                InpaintingChoice::Flux2Klein => {
-                    InpaintingModel::Flux2Klein(Flux2KleinConfig::default())
+                InpaintingChoice::Flux3Klein => {
+                    InpaintingModel::Flux3Klein(EditInpaintConfig::default())
                 }
-                InpaintingChoice::RoremMixed => {
-                    InpaintingModel::RoremMixed(RoremMixedConfig::default())
+                InpaintingChoice::QwenImage => {
+                    InpaintingModel::QwenImage(EditInpaintConfig::default())
+                }
+                InpaintingChoice::QwenImageUncensored => {
+                    InpaintingModel::QwenImageUncensored(EditInpaintConfig::default())
+                }
+                InpaintingChoice::Ideogram46 => {
+                    InpaintingModel::Ideogram46(EditInpaintConfig::default())
                 }
             },
+            inpaint_scope: self.inpaint_scope,
             processor: Default::default(),
         }
     }
@@ -286,18 +305,24 @@ mod tests {
             "--output",
             "output.png",
             "--ocr",
-            "manga-ocr",
+            "hayai-ocr",
             "--inpainting",
-            "flux2-klein",
+            "flux3-klein",
+            "--inpaint-scope",
+            "dialogue",
         ])
         .unwrap();
         assert!(matches!(
             arguments.pipeline_config().ocr,
-            OcrModel::MangaOcr
+            OcrModel::HayaiOcr
         ));
+        assert_eq!(
+            arguments.pipeline_config().inpaint_scope,
+            koharu_pipeline::InpaintScope::Dialogue
+        );
         assert!(matches!(
             arguments.pipeline_config().inpainting,
-            InpaintingModel::Flux2Klein(_)
+            InpaintingModel::Flux3Klein(_)
         ));
     }
 }

@@ -196,6 +196,7 @@ fn target<'a>(config: &'a OpenAiCompatibleConfig, model: &'a str) -> Target<'a> 
 
 /// One request for a JSON answer: what to ask, the images that go with it (as data URLs), and
 /// the JSON schema the answer follows.
+#[derive(Clone)]
 pub(crate) struct Chat {
     pub(crate) system: String,
     pub(crate) user: String,

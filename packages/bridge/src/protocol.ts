@@ -131,6 +131,11 @@ export const commands = {
 	translation: TranslationConfig,
 	inpainting: InpaintingModel,
 	/**
+	 *  Which text the inpainting stage erases: all of it, only the dialogue (inside speech
+	 *  balloons) or only the free text (everything outside them).
+	 */
+	inpaint_scope: InpaintScope,
+	/**
 	 *  Settings for every model are kept independently of the active model.
 	 *  The active stage fields above only select which profile is used.
 	 */
@@ -295,10 +300,6 @@ export type Event = { type: "started"; run: RunId } | { type: "text_delta"; run:
 
 export type ExportFormat = "png" | "psd" | "cbz";
 
-export type Flux2KleinConfig = {
-	prompt?: string,
-};
-
 export type FontFace = {
 	postscript_name: string,
 	weight: number,
@@ -379,11 +380,27 @@ export type GrokConfig = Record<string, never>;
 
 export type GroupRole = "text";
 
-export type InpaintingModel = { model: "lama" } | { model: "aot-inpainting" } | {
-	model: "flux2-klein",
-} & Flux2KleinConfig | {
-	model: "rorem-mixed",
-} & RoremMixedConfig;
+/**
+ *  Which lettering the inpainting stage erases from a page.
+ *
+ *  "Dialogue" is the text the detector found inside a speech balloon; "free text" is every other
+ *  text of the page (sound effects, captions, narration and signs outside a balloon).
+ */
+export type InpaintScope = "all" | "no-sfx" | "dialogue" | "free-text";
+
+export type EditInpaintConfig = {
+	prompt?: string,
+};
+
+export type InpaintingModel = { model: "lama" } | {
+	model: "flux3-klein",
+} & EditInpaintConfig | {
+	model: "qwen-image",
+} & EditInpaintConfig | {
+	model: "qwen-image-uncensored",
+} & EditInpaintConfig | {
+	model: "ideogram-4.6",
+} & EditInpaintConfig;
 
 export type Job = {
 	id: JobId,
@@ -504,7 +521,7 @@ export type ModelSelection = {
 	reasoning?: boolean,
 };
 
-export type OcrModel = { model: "paddleocr-vl-1.6" } | { model: "manga-ocr" } | { model: "manga-ocr-ar" } | { model: "baberu-ocr" } | { model: "hayai-ocr" } | { model: "hayai-ocr-v2.7" } | { model: "pp-ocrv6-manga" } | { model: "vietocr-handwriting" };
+export type OcrModel = { model: "paddleocr-vl-1.6" } | { model: "manga-ocr-ar" } | { model: "baberu-ocr" } | { model: "hayai-ocr" } | { model: "pp-ocrv6-manga" };
 
 export type OpenAiCompatibleConfig = {
 	/**
@@ -601,8 +618,10 @@ export type Preferences = {
 export type ProcessorConfig = {
 	"koharu-layout-highres"?: KoharuLayoutHighresConfig | null,
 	"koharu-layout-rfdetr-seg-2xl"?: KoharuLayoutRFDetrSeg2XLConfig | null,
-	"flux2-klein"?: Flux2KleinConfig | null,
-	"rorem-mixed"?: RoremMixedConfig | null,
+	"flux3-klein"?: EditInpaintConfig | null,
+	"qwen-image"?: EditInpaintConfig | null,
+	"qwen-image-uncensored"?: EditInpaintConfig | null,
+	"ideogram-4.6"?: EditInpaintConfig | null,
 };
 
 export type ProjectInfo = {
@@ -652,11 +671,6 @@ export type RasterLayerKind = "cleanup" | "paint";
 export type Reasoning = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 
 export type Revision = number;
-
-export type RoremMixedConfig = {
-	prompt?: string,
-	negative_prompt?: string,
-};
 
 export type RunId = string;
 
@@ -752,6 +766,15 @@ export type TranslationConfig = {
 	 * page is always translated whole.
 	 */
 	max_segments: number,
+	/**
+	 * How many times a request to a hosted provider is sent again when it fails, for any
+	 * reason. 0 sends each request once.
+	 */
+	request_retries: number,
+	/**
+	 * The seconds to wait before each of those retries.
+	 */
+	retry_delay_secs: number,
 	target_language: string,
 	instructions: string | null,
 };

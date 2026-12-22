@@ -18,7 +18,8 @@ mod stage_runner;
 mod stages;
 
 pub use config::{
-    DetectionModel, InpaintingModel, OcrModel, PipelineConfig, ProcessorConfig, TranslationConfig,
+    DetectionModel, InpaintScope, InpaintingModel, OcrModel, PipelineConfig, ProcessorConfig,
+    TranslationConfig,
 };
 pub use error::{ErrorKind, PipelineError};
 pub use pipeline::Pipeline;
@@ -29,7 +30,7 @@ pub use resources::{DeviceResources, ResourceSnapshot};
 pub use scope::{Bounds, Scope};
 pub use stage::Stage;
 pub use stages::{
-    Flux2KleinConfig, KoharuLayoutHighresConfig, KoharuLayoutRFDetrSeg2XLConfig, RoremMixedConfig,
+    EditInpaintConfig, KoharuLayoutHighresConfig, KoharuLayoutRFDetrSeg2XLConfig,
 };
 
 use images::ImageCache;

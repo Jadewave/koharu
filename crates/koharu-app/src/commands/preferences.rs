@@ -256,11 +256,20 @@ fn remember_pipeline_profiles(config: &mut PipelineConfig) {
             config.processor.koharu_layout_rfdetr_seg_2xl = Some(settings.clone());
         }
     }
-    if let koharu_pipeline::InpaintingModel::Flux2Klein(settings) = &config.inpainting {
-        config.processor.flux2_klein = Some(settings.clone());
-    }
-    if let koharu_pipeline::InpaintingModel::RoremMixed(settings) = &config.inpainting {
-        config.processor.rorem_mixed = Some(settings.clone());
+    match &config.inpainting {
+        koharu_pipeline::InpaintingModel::Flux3Klein(settings) => {
+            config.processor.flux3_klein = Some(settings.clone());
+        }
+        koharu_pipeline::InpaintingModel::QwenImage(settings) => {
+            config.processor.qwen_image = Some(settings.clone());
+        }
+        koharu_pipeline::InpaintingModel::QwenImageUncensored(settings) => {
+            config.processor.qwen_image_uncensored = Some(settings.clone());
+        }
+        koharu_pipeline::InpaintingModel::Ideogram46(settings) => {
+            config.processor.ideogram_4_6 = Some(settings.clone());
+        }
+        koharu_pipeline::InpaintingModel::LaMa {} => {}
     }
 }
 

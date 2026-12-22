@@ -65,7 +65,14 @@ impl ResourceMonitor {
             // Most page-local model calls finish in well under 500 ms. A shorter
             // interval keeps their VRAM use and utilization visible in the UI
             // without polling in a tight loop.
-            let mut interval = tokio::time::interval(Duration::from_millis(100));
+            // With no accelerator there is no VRAM to catch, and ten samples a second would
+            // take time from the models on a machine with few processors.
+            let period = if device.backend == koharu_ml::Backend::Cpu {
+                500
+            } else {
+                100
+            };
+            let mut interval = tokio::time::interval(Duration::from_millis(period));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut host_refresh_tick = 0_u8;
             loop {

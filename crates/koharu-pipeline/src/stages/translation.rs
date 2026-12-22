@@ -40,6 +40,7 @@ pub(super) struct Processor {
 impl Processor {
     pub(super) fn new(config: TranslationConfig, translator: Translator) -> Self {
         translator.set_image_tokens(config.local_image_tokens);
+        translator.set_retry(config.request_retries, config.retry_delay_secs);
         Self {
             config,
             translator,

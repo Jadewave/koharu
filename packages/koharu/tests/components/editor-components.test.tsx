@@ -148,10 +148,13 @@ const preferences: Preferences = {
       local_image_tokens: 700,
       context_summary_chars: 1500,
       max_segments: 40,
+      request_retries: 3,
+      retry_delay_secs: 5,
       target_language: 'en-US',
       instructions: null,
     },
     inpainting: { model: 'lama' },
+    inpaint_scope: 'all',
     processor: {},
   },
   providers: {
@@ -1812,7 +1815,7 @@ describe('greenfield editor', () => {
           total: 4,
           page: 'page',
           stage: 'ocr',
-          model: 'manga-ocr',
+          model: 'hayai-ocr',
           error: null,
         },
       },
@@ -1833,7 +1836,7 @@ describe('greenfield editor', () => {
     expect(screen.getByText('25%')).toBeInTheDocument()
     // Separate elements, so a long label truncates without taking the model.
     expect(screen.getByText('Page 1: cover.png')).toBeInTheDocument()
-    expect(screen.getByText('manga-ocr')).toBeInTheDocument()
+    expect(screen.getByText('hayai-ocr')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
     await waitFor(() => expect(stop).toHaveBeenCalledWith('job'))
   })

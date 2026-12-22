@@ -4,6 +4,7 @@ import { Eraser, FileText, Search } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import {
+  defaultEditPrompt,
   defaultModel,
   modelNames,
   modelOptions,
@@ -20,7 +21,7 @@ import {
   PreferenceSection,
   TextField,
 } from '@/components/preferences/PreferenceFields'
-import type { PipelineConfig } from '@koharu/bridge/protocol'
+import type { InpaintScope, PipelineConfig } from '@koharu/bridge/protocol'
 import {
   Select,
   SelectContent,
@@ -28,6 +29,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@koharu/ui/components/select'
+
+const inpaintScopes = ['all', 'no-sfx', 'dialogue', 'free-text'] as const satisfies ReadonlyArray<InpaintScope>
 
 const stages = [
   ['detection', Search],
@@ -96,6 +99,36 @@ export function PipelinePreferences({
             </PreferenceRow>
           )
         })}
+        <PreferenceRow
+          title={t('settings.pipeline.inpaintScope.title')}
+          description={t('settings.pipeline.inpaintScope.description')}
+        >
+          <Select
+            value={value.inpaint_scope ?? 'all'}
+            items={Object.fromEntries(
+              inpaintScopes.map((scope) => [scope, t(`settings.pipeline.inpaintScope.${scope}`)]),
+            )}
+            onValueChange={(scope) => {
+              if (scope) {
+                onChange({ ...value, inpaint_scope: scope as InpaintScope })
+              }
+            }}
+          >
+            <SelectTrigger
+              aria-label={t('settings.pipeline.inpaintScope.title')}
+              className='h-8 min-w-0 text-[11px]'
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {inpaintScopes.map((scope) => (
+                <SelectItem key={scope} value={scope}>
+                  {t(`settings.pipeline.inpaintScope.${scope}`)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </PreferenceRow>
       </PreferenceSection>
     </PreferencePage>
   )
@@ -176,39 +209,23 @@ function ModelOptions({
           />
         </div>
       )
-    case 'flux2-klein':
+    case 'flux3-klein':
+    case 'qwen-image':
+    case 'qwen-image-uncensored':
+    case 'ideogram-4.6':
       return (
         <TextField
           label={t('settings.pipeline.options.prompt')}
-          value={model.prompt ?? 'Remove the text and reconstruct the background.'}
+          value={model.prompt ?? defaultEditPrompt}
           onChange={(prompt) => onChange({ ...model, prompt })}
         />
       )
-    case 'rorem-mixed':
-      return (
-        <div className='grid grid-cols-2 gap-2'>
-          <TextField
-            label={t('settings.pipeline.options.prompt')}
-            value={model.prompt ?? ''}
-            onChange={(prompt) => onChange({ ...model, prompt })}
-          />
-          <TextField
-            label={t('settings.pipeline.options.negativePrompt')}
-            value={model.negative_prompt ?? ''}
-            onChange={(negative_prompt) => onChange({ ...model, negative_prompt })}
-          />
-        </div>
-      )
     case 'paddleocr-vl-1.6':
-    case 'manga-ocr':
     case 'manga-ocr-ar':
     case 'baberu-ocr':
     case 'hayai-ocr':
-    case 'hayai-ocr-v2.7':
     case 'pp-ocrv6-manga':
-    case 'vietocr-handwriting':
     case 'lama':
-    case 'aot-inpainting':
       return null
   }
 }

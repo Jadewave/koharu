@@ -4925,6 +4925,7 @@ dependencies = [
  "criterion",
  "encoding_rs",
  "fast_image_resize",
+ "futures",
  "icu_properties",
  "image",
  "imageproc",

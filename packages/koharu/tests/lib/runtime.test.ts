@@ -29,10 +29,13 @@ const preferences: Preferences = {
       local_image_tokens: 700,
       context_summary_chars: 1500,
       max_segments: 40,
+      request_retries: 3,
+      retry_delay_secs: 5,
       target_language: 'en-US',
       instructions: null,
     },
     inpainting: { model: 'lama' },
+    inpaint_scope: 'all',
     processor: {},
   },
   providers: {
