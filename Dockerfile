@@ -31,7 +31,12 @@ RUN cargo install tauri-cli --version '=3.0.0-alpha.1' --locked
 ENV LIBCLANG_PATH=/usr/lib/llvm-18/lib
 
 RUN bun install --frozen-lockfile
-RUN bun run build
+RUN for attempt in 1 2 3 4 5; do \
+        bun run build && exit 0; \
+        echo "build attempt $attempt failed"; \
+        if [ "$attempt" -lt 5 ]; then sleep 60; fi; \
+    done; \
+    exit 1
 
 # ONNX Runtime for PP-OCRv6 manga. The Rust side loads it at run time (`ort`
 # `load-dynamic`), so nothing is linked at build time. Keep the version in step
