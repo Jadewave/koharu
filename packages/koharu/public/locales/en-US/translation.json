@@ -413,11 +413,11 @@
       "description": "Choose the models and options used to process each page.",
       "inpaintScope": {
         "all": "All text (sound effects included)",
-        "description": "Which text inpainting erases. Dialogue is the text inside speech balloons; free text is outside them and can be spoken lines too. Sound effects are drawn into the art and are the hardest to erase cleanly. A text's role can be changed in the editor.",
+        "description": "Only this text is erased and sent to be translated; the rest stays as it is on the page. Dialogue is the text inside speech balloons; free text is outside them and can be spoken lines too. Sound effects are drawn into the art and are the hardest to erase cleanly. A text's role can be changed in the editor.",
         "dialogue": "Dialogue only (inside speech balloons)",
         "free-text": "Free text only (outside speech balloons, no sound effects)",
         "no-sfx": "All except sound effects",
-        "title": "Text to erase"
+        "title": "Text to erase and translate"
       },
       "modelLabel": "{{stage}} model",
       "options": {

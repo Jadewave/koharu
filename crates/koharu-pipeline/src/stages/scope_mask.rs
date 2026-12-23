@@ -28,6 +28,31 @@ pub(super) enum TextKind {
     SoundEffect,
 }
 
+/// The kind of a lettering: its role decides, so a role the user changed in the editor counts;
+/// without one it is dialogue when its region lies inside a speech balloon.
+pub(super) fn text_kind(role: Option<&str>, inside_balloon: bool) -> TextKind {
+    match role {
+        Some("dev.koharu.text.sound-effect") => TextKind::SoundEffect,
+        Some("dev.koharu.text.dialogue") => TextKind::Dialogue,
+        Some("dev.koharu.text.free-text") => TextKind::FreeText,
+        _ if inside_balloon => TextKind::Dialogue,
+        _ => TextKind::FreeText,
+    }
+}
+
+impl TextKind {
+    /// Whether `scope` covers this kind: the text the run erases, and sends to be translated.
+    pub(super) fn in_scope(self, scope: InpaintScope) -> bool {
+        let bit = match self {
+            Self::Dialogue => InpaintScope::DIALOGUE_BIT,
+            Self::FreeText => InpaintScope::FREE_TEXT_BIT,
+            // Only `All` covers sound effects.
+            Self::SoundEffect => return scope == InpaintScope::All,
+        };
+        scope == InpaintScope::All || scope.bits() & bit != 0
+    }
+}
+
 /// A text region of the page.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct TextArea {
@@ -38,13 +63,7 @@ pub(super) struct TextArea {
 
 impl TextArea {
     fn wanted(&self, scope: InpaintScope) -> bool {
-        let bit = match self.kind {
-            TextKind::Dialogue => InpaintScope::DIALOGUE_BIT,
-            TextKind::FreeText => InpaintScope::FREE_TEXT_BIT,
-            // Only `All` erases sound effects, and it does not narrow the mask at all.
-            TextKind::SoundEffect => return scope == InpaintScope::All,
-        };
-        scope.bits() & bit != 0
+        self.kind.in_scope(scope)
     }
 
     fn bounds(&self) -> Option<[f32; 4]> {
@@ -192,6 +211,29 @@ mod tests {
         let texts = vec![square(100.0, 100.0, 40.0, TextKind::Dialogue),
             square(300.0, 300.0, 40.0, TextKind::FreeText)];
         (mask, texts)
+    }
+
+    #[test]
+    fn a_line_is_sent_to_translation_exactly_when_its_kind_is_erased() {
+        use InpaintScope::{All, Dialogue, FreeText, NoSfx};
+        for (kind, covered) in [
+            (TextKind::Dialogue, vec![All, NoSfx, Dialogue]),
+            (TextKind::FreeText, vec![All, NoSfx, FreeText]),
+            (TextKind::SoundEffect, vec![All]),
+        ] {
+            for scope in [All, NoSfx, Dialogue, FreeText] {
+                assert_eq!(kind.in_scope(scope), covered.contains(&scope), "{kind:?} {scope:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_role_decides_the_kind_before_the_balloon_does() {
+        assert_eq!(text_kind(Some("dev.koharu.text.free-text"), true), TextKind::FreeText);
+        assert_eq!(text_kind(Some("dev.koharu.text.dialogue"), false), TextKind::Dialogue);
+        assert_eq!(text_kind(Some("dev.koharu.text.sound-effect"), true), TextKind::SoundEffect);
+        assert_eq!(text_kind(None, true), TextKind::Dialogue);
+        assert_eq!(text_kind(None, false), TextKind::FreeText);
     }
 
     #[test]

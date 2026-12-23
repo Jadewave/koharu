@@ -46,7 +46,7 @@ struct Arguments {
     #[arg(long, default_value = "gemma4-12b-it")]
     llm: String,
 
-    /// Which text to erase: all, no-sfx (all but sound effects), dialogue (inside speech
+    /// Which text to erase and translate: all, no-sfx (all but sound effects), dialogue (inside speech
     /// balloons) or free-text (outside them).
     #[arg(long, value_parser = parse_scope, default_value = "all")]
     inpaint_scope: koharu_pipeline::InpaintScope,

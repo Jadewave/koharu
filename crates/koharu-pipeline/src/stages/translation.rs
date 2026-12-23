@@ -18,12 +18,17 @@ use koharu_translator::{
 
 use crate::TranslationConfig;
 
+use super::scope_mask::text_kind;
+use crate::InpaintScope;
 use super::{StageInput, StageProcessor, finish, generation};
 
 const PRODUCER: &str = "dev.koharu.pipeline.translation";
 
 pub(super) struct Processor {
     config: TranslationConfig,
+    /// The kinds of text the run erases; only their lines are sent to be translated, so what
+    /// stays on the page keeps its own lettering.
+    scope: InpaintScope,
     translator: Translator,
     /// Translations that a multi-page request produced for the pages after its first one,
     /// by text content: the source they were made from, and the translation. Each page takes
@@ -38,11 +43,16 @@ pub(super) struct Processor {
 }
 
 impl Processor {
-    pub(super) fn new(config: TranslationConfig, translator: Translator) -> Self {
+    pub(super) fn new(
+        config: TranslationConfig,
+        scope: InpaintScope,
+        translator: Translator,
+    ) -> Self {
         translator.set_image_tokens(config.local_image_tokens);
         translator.set_retry(config.request_retries, config.retry_delay_secs);
         Self {
             config,
+            scope,
             translator,
             pending: Mutex::new(BTreeMap::new()),
             analysis: Mutex::new(BTreeMap::new()),
@@ -94,8 +104,9 @@ impl Processor {
         let mut order = Vec::new();
         let mut pages = Vec::new();
         for input in &inputs {
-            let texts = match page_texts(input, input.page, |entity| input.contains_entity(entity))
-            {
+            let texts = match page_texts(input, input.page, self.scope_of(input), |entity| {
+                input.contains_entity(entity)
+            }) {
                 Ok(texts) => texts,
                 Err(error) => {
                     tracing::warn!(%error, "could not read the text of a page for the analysis");
@@ -206,7 +217,9 @@ impl StageProcessor for Processor {
     }
 
     async fn process(&self, input: StageInput) -> Result<koharu_scene::Patch> {
-        let current = page_texts(&input, input.page, |entity| input.contains_entity(entity))?;
+        let current = page_texts(&input, input.page, self.scope_of(&input), |entity| {
+            input.contains_entity(entity)
+        })?;
 
         // A page that came after the first of a multi-page request was translated with it.
         let mut translations = BTreeMap::new();
@@ -262,6 +275,16 @@ impl StageProcessor for Processor {
 }
 
 impl Processor {
+    /// The scope for a run: text the user picked (entities or a region) is translated whatever
+    /// its kind.
+    fn scope_of(&self, input: &StageInput) -> InpaintScope {
+        if input.has_selection() {
+            InpaintScope::All
+        } else {
+            self.scope
+        }
+    }
+
     /// Translates the current page, together with the next ones when `batch_pages` asks for
     /// them and the model sees the pages: the pages go to the model as one scene, each with its
     /// image. The
@@ -349,7 +372,7 @@ impl Processor {
                 if pages.len() >= self.config.batch_pages || total >= self.config.max_segments {
                     break;
                 }
-                let texts = page_texts(input, page, |entity| {
+                let texts = page_texts(input, page, self.scope, |entity| {
                     crate::scope::contains_entity(&input.scene, page, None, None, entity)
                 })?;
                 let count = texts.translatable().len();
@@ -547,6 +570,7 @@ impl PageTexts {
 fn page_texts(
     input: &StageInput,
     page: EntityId,
+    scope: InpaintScope,
     included: impl Fn(EntityId) -> Result<bool>,
 ) -> Result<PageTexts> {
     let mut texts = PageTexts {
@@ -562,6 +586,9 @@ fn page_texts(
             let Some(source) = content.source()? else {
                 continue;
             };
+            if scope != InpaintScope::All && !line_in_scope(input, content.id(), scope)? {
+                continue;
+            }
             if !source.text.value.trim().is_empty() {
                 texts.targets.push((content.id(), source.text.value));
                 texts.boxes.push(layer.frame()?.as_ref().and_then(bounds));
@@ -569,6 +596,25 @@ fn page_texts(
         }
     }
     Ok(texts)
+}
+
+/// Whether the text `content` was read from is of a kind `scope` covers. A text that was not
+/// read from the page (the user made it) always is.
+fn line_in_scope(input: &StageInput, content: EntityId, scope: InpaintScope) -> Result<bool> {
+    let Some(relation) = input
+        .scene
+        .relation_from::<koharu_scene::RecognizedFrom>(content)?
+    else {
+        return Ok(true);
+    };
+    let region = relation.value().target;
+    let role = input.scene.component::<koharu_scene::TextRole>(content)?;
+    let inside = input
+        .scene
+        .relations_from_as::<koharu_scene::Inside>(region)
+        .next()
+        .is_some();
+    Ok(text_kind(role.as_ref().map(|role| role.role.as_str()), inside).in_scope(scope))
 }
 
 /// Characters that stand for a silence or a trailing off when a bubble holds nothing else:

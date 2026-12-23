@@ -408,8 +408,8 @@
       },
       "title": "Canalización",
       "inpaintScope": {
-        "title": "Texto que se borra",
-        "description": "Qué texto borra el inpainting. El diálogo es el texto de los bocadillos; el texto libre está fuera y también puede ser hablado. Las onomatopeyas forman parte del dibujo y son las más difíciles de borrar. El tipo de cada texto se puede cambiar en el editor.",
+        "title": "Texto que se borra y se traduce",
+        "description": "Solo este texto se borra y se envía a traducir; el resto queda como está. El diálogo es el texto de los bocadillos; el texto libre está fuera y también puede ser hablado. Las onomatopeyas forman parte del dibujo y son las más difíciles de borrar. El tipo de cada texto se puede cambiar en el editor.",
         "all": "Todo el texto (incluidas las onomatopeyas)",
         "no-sfx": "Todo menos las onomatopeyas",
         "dialogue": "Solo diálogo (dentro de los bocadillos)",

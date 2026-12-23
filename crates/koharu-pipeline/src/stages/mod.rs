@@ -61,6 +61,11 @@ impl StageInput {
         self.page
     }
 
+    /// Whether the run is on text the user picked rather than on whole pages.
+    fn has_selection(&self) -> bool {
+        self.entities.is_some() || self.region.is_some()
+    }
+
     fn contains_entity(&self, entity: EntityId) -> Result<bool> {
         crate::scope::contains_entity(
             &self.scene,
@@ -106,7 +111,11 @@ impl Stages {
                 }
             },
             ocr: ocr::Processor::new(config.ocr.clone(), device.clone()),
-            translation: translation::Processor::new(config.translation.clone(), translator),
+            translation: translation::Processor::new(
+                config.translation.clone(),
+                config.inpaint_scope,
+                translator,
+            ),
             inpainting: inpainting::Processor::new(config.inpainting()?, config.inpaint_scope, device.clone())?,
         })
     }

@@ -408,8 +408,8 @@
       },
       "title": "İşlem hattı",
       "inpaintScope": {
-        "title": "Silinecek metin",
-        "description": "İnpainting'in sileceği metin. Diyalog konuşma balonlarının içindeki metindir; serbest metin balonların dışındadır ve konuşma da olabilir. Ses efektleri çizimin parçasıdır ve temiz silinmesi en zor olanlardır. Metnin türü düzenleyicide değiştirilebilir.",
+        "title": "Silinip çevrilecek metin",
+        "description": "Yalnızca bu metin silinir ve çeviriye gönderilir; gerisi sayfada olduğu gibi kalır. Diyalog konuşma balonlarının içindeki metindir; serbest metin balonların dışındadır ve konuşma da olabilir. Ses efektleri çizimin parçasıdır ve temiz silinmesi en zor olanlardır. Metnin türü düzenleyicide değiştirilebilir.",
         "all": "Tüm metin (ses efektleri dahil)",
         "no-sfx": "Ses efektleri dışında her şey",
         "dialogue": "Yalnızca diyalog (balonların içi)",

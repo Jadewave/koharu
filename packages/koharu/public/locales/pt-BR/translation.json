@@ -408,8 +408,8 @@
       },
       "title": "Pipeline",
       "inpaintScope": {
-        "title": "Texto a apagar",
-        "description": "Qual texto o inpainting apaga. Diálogo é o texto dentro dos balões; texto livre fica fora deles e também pode ser fala. Onomatopeias fazem parte da arte e são as mais difíceis de apagar. O tipo de cada texto pode ser alterado no editor.",
+        "title": "Texto a apagar e traduzir",
+        "description": "Somente este texto é apagado e enviado para tradução; o restante permanece como está. Diálogo é o texto dentro dos balões; texto livre fica fora deles e também pode ser fala. Onomatopeias fazem parte da arte e são as mais difíceis de apagar. O tipo de cada texto pode ser alterado no editor.",
         "all": "Todo o texto (incluindo onomatopeias)",
         "no-sfx": "Tudo, exceto onomatopeias",
         "dialogue": "Somente diálogo (dentro dos balões)",

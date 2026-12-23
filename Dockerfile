@@ -31,6 +31,9 @@ RUN cargo install tauri-cli --version '=3.0.0-alpha.1' --locked
 ENV LIBCLANG_PATH=/usr/lib/llvm-18/lib
 
 RUN bun install --frozen-lockfile
+# The build downloads tools from GitHub releases (wasm-pack and others), which now and then
+# answer 504. Try again instead of failing the image; what cargo has compiled is kept between
+# attempts.
 RUN for attempt in 1 2 3 4 5; do \
         bun run build && exit 0; \
         echo "build attempt $attempt failed"; \

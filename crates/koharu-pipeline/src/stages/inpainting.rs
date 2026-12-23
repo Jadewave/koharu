@@ -513,20 +513,15 @@ fn text_areas(input: &StageInput) -> Result<Vec<TextArea>> {
                 break;
             }
         }
-        let kind = match role.as_deref() {
-            _ if !is_text => TextKind::SoundEffect,
-            Some("dev.koharu.text.sound-effect") => TextKind::SoundEffect,
-            Some("dev.koharu.text.dialogue") => TextKind::Dialogue,
-            Some("dev.koharu.text.free-text") => TextKind::FreeText,
-            _ if input
+        let kind = if is_text {
+            let inside = input
                 .scene
                 .relations_from_as::<koharu_scene::Inside>(id)
                 .next()
-                .is_some() =>
-            {
-                TextKind::Dialogue
-            }
-            _ => TextKind::FreeText,
+                .is_some();
+            scope_mask::text_kind(role.as_deref(), inside)
+        } else {
+            TextKind::SoundEffect
         };
         areas.push(TextArea {
             polygon: geometry

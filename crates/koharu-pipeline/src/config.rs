@@ -7,7 +7,8 @@ use crate::stages::{
     EditInpaintConfig, KoharuLayoutHighresConfig, KoharuLayoutRFDetrSeg2XLConfig,
 };
 
-/// Which lettering the inpainting stage erases from a page.
+/// Which lettering a run works on: what the inpainting stage erases from a page is also all the
+/// translation stage sends to be translated.
 ///
 /// Text comes in three kinds, the role the detector (or the user, in the editor) gave it:
 /// "dialogue" (inside a speech balloon), "free text" (outside the balloons, which is often spoken
