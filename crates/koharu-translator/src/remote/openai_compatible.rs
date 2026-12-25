@@ -306,6 +306,9 @@ pub(super) async fn chat_json(
         .ok()
         .and_then(|ways| ways.get(&key).copied())
         .unwrap_or(0);
+    // Whether the answer is asked for as a stream (see `stream`), and with its token counts.
+    let mut streams = true;
+    let mut counts_usage = true;
     loop {
         let mut whole = body.clone();
         if generation.reasoning == Some(true) && is_deepseek(model) {
@@ -317,6 +320,12 @@ pub(super) async fn chat_json(
             // With every way tried in vain, the likeliest one is sent.
             ways.get(way).unwrap_or(&ways[0]).apply(&mut sent);
         }
+        if streams {
+            sent["stream"] = true.into();
+            if counts_usage {
+                sent["stream_options"] = serde_json::json!({ "include_usage": true });
+            }
+        }
         let http = client.post(&url).json(&sent);
         let http = match &api_key {
             Some(api_key) => http.bearer_auth(api_key.expose_secret()),
@@ -325,6 +334,23 @@ pub(super) async fn chat_json(
         let response: ChatResponse = match send_json("openai-compatible", http).await {
             Ok(response) => response,
             Err(error) => {
+                // A server that refuses to stream, or to count the tokens of a stream.
+                if let Error::Api {
+                    status: 400 | 422,
+                    message,
+                    ..
+                } = &error
+                {
+                    let message = message.to_ascii_lowercase().replace("upstream", "");
+                    if counts_usage && message.contains("stream_options") {
+                        counts_usage = false;
+                        continue;
+                    }
+                    if streams && message.contains("stream") {
+                        streams = false;
+                        continue;
+                    }
+                }
                 let (more, next_way) = match &error {
                     Error::Api {
                         status, message, ..
@@ -1017,5 +1043,40 @@ mod tests {
         let body = serde_json::json!({"model": "m", "response_format": {}, "max_tokens": 5});
         let value = without_fields(&body, &["response_format", "reasoning_effort"]);
         assert_eq!(value, serde_json::json!({"model": "m", "max_tokens": 5}));
+    }
+}
+
+#[cfg(test)]
+mod streamed_answer_tests {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_streamed_answer_is_read_like_a_plain_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 4096]).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            for part in [
+                "data: {\"choices\":[{\"delta\":{\"content\":\"xin \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"chào\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ] {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                socket.write_all(part.as_bytes()).await.unwrap();
+            }
+        });
+        let request = reqwest::Client::new().post(url).body("{}");
+        let answer: ChatResponse = send_json("test", request).await.unwrap();
+        let choice = answer.choices.into_iter().next().unwrap();
+        assert_eq!(choice.message.content.unwrap().text(), "xin chào");
+        assert_eq!(choice.finish_reason.as_deref(), Some("stop"));
     }
 }

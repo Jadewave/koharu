@@ -11,6 +11,7 @@ mod openai;
 mod openai_compatible;
 mod openrouter;
 mod retry;
+mod stream;
 mod usage;
 
 use anyhow::Context;
@@ -359,6 +360,11 @@ pub(super) async fn send_json<T: DeserializeOwned>(
             message: text.chars().take(4096).collect(),
         });
     }
+
+    // A streamed answer becomes the answer a plain request gets.
+    let text = stream::assemble(&text)
+        .with_context(|| format!("failed to read {provider} response"))?
+        .unwrap_or(text);
 
     usage::record(provider, &text);
 
