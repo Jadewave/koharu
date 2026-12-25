@@ -505,7 +505,7 @@
       "requestRetries": "Retries when a request fails",
       "requestRetriesDescription": "How many times a request to a translation provider is sent again when it fails, for any reason. 0 sends every request once. At most 10.",
       "retryDelay": "Wait before each retry (seconds)",
-      "retryDelayDescription": "How long to wait before every retry. At most 300.",
+      "retryDelayDescription": "How long to wait before every retry.",
       "model": "Model",
       "modelDescription": "Provider labels identify where each model runs; connections are configured separately.",
       "modelQuantization": "Model quantization",

@@ -461,7 +461,7 @@
       "requestRetries": "Novas tentativas quando uma solicitação falha",
       "requestRetriesDescription": "Quantas vezes uma solicitação que falhou é reenviada ao provedor de tradução, qualquer que seja o motivo. 0 envia uma única vez. No máximo 10.",
       "retryDelay": "Espera antes de cada nova tentativa (segundos)",
-      "retryDelayDescription": "Quanto esperar antes de cada nova tentativa. No máximo 300."
+      "retryDelayDescription": "Quanto esperar antes de cada nova tentativa."
     },
     "typesetting": {
       "addFamily": "Adicionar família de fontes",

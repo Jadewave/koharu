@@ -461,7 +461,7 @@
       "requestRetries": "İstek başarısız olduğunda yeniden deneme",
       "requestRetriesDescription": "Çeviri sağlayıcısına yapılan başarısız bir isteğin, nedeni ne olursa olsun, kaç kez yeniden gönderileceği. 0 bir kez gönderir. En fazla 10.",
       "retryDelay": "Her denemeden önce bekleme (saniye)",
-      "retryDelayDescription": "Her yeniden denemeden önce beklenecek süre. En fazla 300."
+      "retryDelayDescription": "Her yeniden denemeden önce beklenecek süre."
     },
     "typesetting": {
       "addFamily": "Yazı tipi ailesi ekle",

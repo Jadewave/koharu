@@ -802,7 +802,15 @@ impl Traversal<'_> {
                 .as_ref()
                 .and_then(|value| value.color)
                 .unwrap_or([0, 0, 0, 255]),
-            stroke: resolve_stroke(typography.as_ref()),
+            stroke: resolve_stroke(typography.as_ref()).or_else(|| {
+                contrast_stroke(
+                    typography.as_ref(),
+                    typography
+                        .as_ref()
+                        .and_then(|value| value.color)
+                        .unwrap_or([0, 0, 0, 255]),
+                )
+            }),
             line_height: 1.15,
             letter_spacing: 0.0,
             word_spacing: 0.0,
@@ -1485,6 +1493,33 @@ fn resolve_stroke(typography: Option<&Typography>) -> Option<StrokeOptions> {
     Some(StrokeOptions {
         color: typography.stroke_color.unwrap_or([u8::MAX; 4]),
         width_px,
+    })
+}
+
+/// The width of the automatic outline as a share of the font size. Half of a stroke lies under
+/// the fill, so a little under a tenth of the size shows around each letter.
+const AUTO_STROKE_RATIO: f32 = 0.18;
+/// The size a text is laid out at before an automatic fit scales it, outline included.
+const AUTO_FIT_BASE_SIZE: f32 = 24.0;
+
+/// The outline of a text nobody gave one: without it lettering drawn over a picture can vanish
+/// into it (white on a pale wall, black on a dark sofa). It is white around dark letters and
+/// black around light ones. A stroke width that is set, 0 included, is the user's choice and
+/// gets no automatic outline.
+fn contrast_stroke(typography: Option<&Typography>, fill: [u8; 4]) -> Option<StrokeOptions> {
+    if typography.is_some_and(|value| value.stroke_width.is_some()) {
+        return None;
+    }
+    let size = typography
+        .filter(|value| !value.auto_fit)
+        .and_then(|value| value.size)
+        .map_or(AUTO_FIT_BASE_SIZE, |size| size as f32);
+    let [red, green, blue, _] = fill.map(f32::from);
+    let light = 0.299 * red + 0.587 * green + 0.114 * blue > 140.0;
+    let tone = if light { 0 } else { u8::MAX };
+    Some(StrokeOptions {
+        color: [tone, tone, tone, u8::MAX],
+        width_px: size * AUTO_STROKE_RATIO,
     })
 }
 
@@ -2320,5 +2355,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("not contiguous"));
+    }
+}
+
+#[cfg(test)]
+mod contrast_stroke_tests {
+    use super::*;
+
+    #[test]
+    fn dark_letters_get_a_white_outline_and_light_letters_a_black_one() {
+        let dark = contrast_stroke(None, [20, 20, 20, 255]).unwrap();
+        assert_eq!(dark.color, [255, 255, 255, 255]);
+        let light = contrast_stroke(None, [250, 250, 250, 255]).unwrap();
+        assert_eq!(light.color, [0, 0, 0, 255]);
+        assert!(dark.width_px > 0.0);
     }
 }

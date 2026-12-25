@@ -34,7 +34,7 @@ pub use openai_compatible::{
 pub(crate) use openai_compatible::Chat;
 pub use usage::{TokenUsage, Tokens, reset_token_usage, token_usage};
 pub(crate) use retry::set_policy as set_retry_policy;
-pub use retry::{MAX_DELAY_SECS, MAX_RETRIES, RetryPolicy};
+pub use retry::{MAX_RETRIES, RetryPolicy};
 pub use openrouter::OpenRouterConfig;
 
 use crate::{
@@ -301,6 +301,12 @@ pub(super) async fn send_json<T: DeserializeOwned>(
     request: RequestBuilder,
 ) -> Result<T> {
     // A request error names its URL, and the URL of some providers holds the API key.
+    // How large the request is, to tell why a provider refuses it: many pages make a large one.
+    let request_bytes = request
+        .try_clone()
+        .and_then(|copy| copy.build().ok())
+        .and_then(|built| built.body().and_then(|body| body.as_bytes().map(<[u8]>::len)));
+
     let response = request
         .send()
         .await
@@ -327,6 +333,15 @@ pub(super) async fn send_json<T: DeserializeOwned>(
     );
 
     if !status.is_success() {
+        // The reason as the provider words it. A quota error keeps only the provider's name,
+        // so without this line the reason of a refused request is lost.
+        tracing::warn!(
+            provider,
+            status = status.as_u16(),
+            request_bytes,
+            answer = %text.chars().take(1000).collect::<String>(),
+            "the provider refused the request"
+        );
         let lower = text.to_ascii_lowercase();
 
         if status == StatusCode::TOO_MANY_REQUESTS

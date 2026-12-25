@@ -11,8 +11,6 @@ use crate::Result;
 
 /// The most retries a request may be given.
 pub const MAX_RETRIES: u32 = 10;
-/// The longest wait, in seconds, before a retry.
-pub const MAX_DELAY_SECS: u32 = 300;
 
 /// How many times a failed request is sent again, and the wait before each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,13 +27,13 @@ impl RetryPolicy {
         delay: Duration::from_secs(5),
     };
 
-    /// The policy of `retries` retries `delay_secs` apart, held to `MAX_RETRIES` and
-    /// `MAX_DELAY_SECS`.
+    /// The policy of `retries` retries `delay_secs` apart. The retries are held to
+    /// `MAX_RETRIES`; the wait is as long as the user chose.
     #[must_use]
     pub fn new(retries: u32, delay_secs: u32) -> Self {
         Self {
             retries: retries.min(MAX_RETRIES),
-            delay: Duration::from_secs(u64::from(delay_secs.min(MAX_DELAY_SECS))),
+            delay: Duration::from_secs(u64::from(delay_secs)),
         }
     }
 }
@@ -97,10 +95,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_policy_is_held_to_its_limits() {
+    fn the_retries_are_limited_and_the_wait_is_not() {
         let policy = RetryPolicy::new(1_000, 1_000_000);
         assert_eq!(policy.retries, MAX_RETRIES);
-        assert_eq!(policy.delay, Duration::from_secs(u64::from(MAX_DELAY_SECS)));
+        assert_eq!(policy.delay, Duration::from_secs(1_000_000));
     }
 
     async fn run(retries: u32, failures: u32) -> (Result<u32>, u32) {

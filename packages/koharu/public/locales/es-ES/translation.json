@@ -461,7 +461,7 @@
       "requestRetries": "Reintentos si falla una solicitud",
       "requestRetriesDescription": "Cuántas veces se vuelve a enviar una solicitud fallida al proveedor de traducción, sea cual sea el motivo. Con 0 se envía una sola vez. Máximo 10.",
       "retryDelay": "Espera antes de cada reintento (segundos)",
-      "retryDelayDescription": "Cuánto se espera antes de cada reintento. Máximo 300."
+      "retryDelayDescription": "Cuánto se espera antes de cada reintento."
     },
     "typesetting": {
       "addFamily": "Añadir familia tipográfica",

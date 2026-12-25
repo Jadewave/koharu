@@ -436,12 +436,6 @@ impl PipelineConfig {
                 koharu_translator::MAX_RETRIES
             )
         }
-        if translation.retry_delay_secs > koharu_translator::MAX_DELAY_SECS {
-            bail!(
-                "retry delay must be at most {} seconds",
-                koharu_translator::MAX_DELAY_SECS
-            )
-        }
         let _ = self.detection()?;
         let _ = self.inpainting()?;
         Ok(())
@@ -653,9 +647,7 @@ mod tests {
         config.translation.request_retries = koharu_translator::MAX_RETRIES + 1;
         assert!(config.validate().is_err());
         config.translation.request_retries = 0;
-        config.translation.retry_delay_secs = koharu_translator::MAX_DELAY_SECS + 1;
-        assert!(config.validate().is_err());
-        config.translation.retry_delay_secs = 0;
+        config.translation.retry_delay_secs = u32::MAX;
         assert!(config.validate().is_ok());
     }
 

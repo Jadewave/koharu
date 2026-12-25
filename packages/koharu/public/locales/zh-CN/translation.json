@@ -461,7 +461,7 @@
       "requestRetries": "请求失败时的重试次数",
       "requestRetriesDescription": "向翻译服务商发送的请求失败后，无论原因如何，重新发送的次数。0 表示只发送一次。最多 10。",
       "retryDelay": "每次重试前的等待时间（秒）",
-      "retryDelayDescription": "每次重试前等待的时间。最多 300。"
+      "retryDelayDescription": "每次重试前等待的时间。"
     },
     "typesetting": {
       "addFamily": "添加字体系列",

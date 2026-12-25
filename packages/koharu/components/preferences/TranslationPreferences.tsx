@@ -204,12 +204,11 @@ export function TranslationPreferences({
             label={t('settings.translation.retryDelay')}
             value={value.retry_delay_secs}
             min={0}
-            max={300}
             step={1}
             onChange={(retry_delay_secs) =>
               onChange({
                 ...value,
-                retry_delay_secs: Math.min(300, Math.max(0, Math.round(retry_delay_secs ?? 5))),
+                retry_delay_secs: Math.max(0, Math.round(retry_delay_secs ?? 5)),
               })
             }
           />

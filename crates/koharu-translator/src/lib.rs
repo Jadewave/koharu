@@ -32,7 +32,7 @@ use local::LocalTranslator;
 
 pub use analysis::{AnalysisConfig, AnalysisModel, AnalysisPage, AnalysisSelection, PageAnalysis};
 pub use remote::{
-    MAX_DELAY_SECS, MAX_RETRIES, OpenAiCompatibleConfig, OpenAiCompatibleEndpoint, RetryPolicy,
+    MAX_RETRIES, OpenAiCompatibleConfig, OpenAiCompatibleEndpoint, RetryPolicy,
     TokenUsage, Tokens, endpoint_secret_key, is_endpoint_id,
 };
 pub use backend::{ExpectedPair, GlossaryEntry, TranslationContext, TranslationRequest};
@@ -432,7 +432,7 @@ impl Translator {
     /// Sets how a failed request to a hosted provider is sent again: `retries` more times,
     /// `delay_secs` seconds before each, whatever the reason of the failure. 0 retries sends
     /// every request once. Applies to every request sent from now on, the analysis, the review
-    /// and the glossary included; the values are held to `MAX_RETRIES` and `MAX_DELAY_SECS`.
+    /// and the glossary included; the retries are held to `MAX_RETRIES`.
     pub fn set_retry(&self, retries: u32, delay_secs: u32) {
         remote::set_retry_policy(RetryPolicy::new(retries, delay_secs));
     }
